@@ -106,15 +106,16 @@ Recorded 2026-11-29. The row is the server's list and nothing else: the page kee
 - **Order is the order of opening.** The same order appears in the row, in the Sessions sheet and in the agent's list. Chips are not draggable: a grabbing pointer was the only thing that announced it, the order was never kept past a redraw, and neither keyboard nor touch could reach it. Sessions are told apart by name.
 - **An agent has the same list and the same actions** (`panes session`), and its creates and renames leave the person's view alone. The one exception is `session activate`, which moves every open window to a shell, and exists for when the person asked to see it.
 
-## Motions (Or: Five Motions, Then We Stop)
+## Motions (Or: Six Motions, Then We Stop)
 
-Five motions, all with a job. The house style is arrive, do not perform.
+Six motions, all with a job. The house style is arrive, do not perform.
 
 1. **Drawer reveal** — Tools opens and closes; 260ms; `cubic-bezier(.2,.8,.2,1)`; reduced-motion: immediate, no transform.
 2. **Surface switch** — terminal or browser surface enters; 220ms; `cubic-bezier(.2,.8,.2,1)`; reduced-motion: immediate.
 3. **Control press** — pointer down/up on controls; 180ms; `cubic-bezier(.2,.8,.2,1)`; reduced-motion: no transform/transition.
 4. **Active tab feedback** — selected tab background and border; 200ms; `cubic-bezier(.2,.8,.2,1)`; reduced-motion: immediate. The current shell's chip uses this motion.
 5. **Tool state** — active tool row fill, white text, and checkmark; 180ms; `cubic-bezier(.2,.8,.2,1)`; reduced-motion: immediate.
+6. **Ask arrival** — an agent's access ask docks under a pane's header: the row is there at once and its content arrives in place, opacity 0 to 1 and 4px up to rest; 200ms; `cubic-bezier(.2,.8,.2,1)`; reduced-motion: immediate.
 
 Reduced motion also disables the xterm cursor blink and the two-finger inertia scroller. No parallax or continuous motion is used.
 

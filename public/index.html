@@ -1237,7 +1237,9 @@
   sendInputFn = (data) => guard.send(data);
   bindAttachmentDrop();
 
-  addTerminalResource(bindInputGuard(term, guard));
+  // While a resumed shell's earlier output is being replayed, the terminal's
+  // answers to questions in that output must not be typed into the shell.
+  addTerminalResource(bindInputGuard(term, guard, { ignoreGenerated: () => resumeReplay !== null }));
 
    // Take focus on load where there is no touchscreen, so the very first
    // keypress reaches the terminal. A tablet would get its on-screen keyboard

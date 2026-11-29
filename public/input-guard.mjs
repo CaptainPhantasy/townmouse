@@ -172,8 +172,15 @@ export class InputGuard {
 
 /** Preserve the browser's input source while xterm emits onData. Capture runs
  * before xterm's listeners; eventPhase becomes zero when dispatch ends, so an
- * asynchronous composition finalization never inherits a stale keyboard flag. */
-export function bindInputGuard(term, guard) {
+ * asynchronous composition finalization never inherits a stale keyboard flag.
+ *
+ * `ignoreGenerated` is asked about each piece of input that has no key, paste
+ * or composition behind it. The terminal's answers to questions it was asked
+ * arrive that way. While a resumed shell's earlier output is being replayed,
+ * those questions were asked long ago, and an answer would be typed into a
+ * shell that is waiting for a command: the page passes a function that is true
+ * for the length of a replay. */
+export function bindInputGuard(term, guard, { ignoreGenerated } = {}) {
   let inputEvent = null;
   let composing = false;
   const capture = (event) => { inputEvent = event; };
@@ -195,6 +202,7 @@ export function bindInputGuard(term, guard) {
         source = inputEvent.type === 'paste' ? 'paste' : 'keyboard';
       }
     }
+    if (source === 'unknown' && ignoreGenerated && ignoreGenerated()) return;
     guard.onData(data, { source });
   });
   return () => {

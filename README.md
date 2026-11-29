@@ -41,8 +41,9 @@ so the two products run side by side on one machine.
   compatibility.
 - **Agent browser.** A separate context with control granted. Hide view keeps it
   running headless; reopen Agent to observe the same context. In the pane
-  workspace, the agent gets native access through the injected environment. The
-  single-browser view keeps its bearer-token path for compatibility.
+  workspace, the agent works through the injected environment, on its own panes
+  and on the owner's panes the owner has granted. The single-browser view keeps
+  its bearer-token path for compatibility.
 - **Three layouts.** Desktop sidebar, tablet rail, phone bottom navigation. The
   phone shows one task surface at a time; its key bar collapses to one row and
   expands on demand. After seven seconds without a touch, the phone chrome drops
@@ -251,6 +252,16 @@ rendered by the server, and its viewport reflows to the pane's actual size so
 text wraps at the pane edge. `alert`/`confirm`/`prompt` dialogs wait for an
 answer in a pane card (or `panes pane dialog`) instead of deadlocking the page.
 
+**Your panes are yours.** Each pane you open says in its header what an agent
+may do in it, under **Agent access**: **Private**, **View only**, or **Allow
+control**. These are the same three levels, in the same words, as the browser
+tab's Share row. Yours start Private, and no agent can see into one, read from
+it or type into it until you say so. When an agent needs one of your panes, it
+asks; the ask appears on that pane, with its reason, and you answer there: View
+only, Allow control, or Not now. Setting a pane back to Private ends what an
+agent was doing on it at once. The Orchestrator pane, and any pane an agent
+opens, belong to the agents, and are marked that way.
+
 Drop or paste a file or image onto a terminal pane. The file is uploaded once
 into the state directory's `attachments/<date>/` tree (25 MB per request; daily
 quota; old buckets archived), and a shell-quoted absolute path is inserted into
@@ -292,6 +303,7 @@ No code is copied between the browser and the terminal. Run the CLI directly:
 "$TOWNMOUSE_PANES_CLI" pane browser sizing fixed --width 1280 --height 800
 "$TOWNMOUSE_PANES_CLI" pane status <pane-id> --state blocked
 "$TOWNMOUSE_PANES_CLI" pane text <pane-id>
+"$TOWNMOUSE_PANES_CLI" pane request <pane-id> --level control --message "why"
 "$TOWNMOUSE_PANES_CLI" attach ./screenshot.png --pane <pane-id>
 ```
 
@@ -299,6 +311,24 @@ No code is copied between the browser and the terminal. Run the CLI directly:
 what it needs, what it returns, and what this connection may not do. `pane
 create` defaults to the current tab; a tab holds up to four panes and can mix
 terminals and browsers freely.
+
+A pane you open through the CLI or the API is yours to use, and so is the
+Orchestrator pane. A pane the owner opened is Private to you until they give it
+View only (you can read it) or Allow control (you can read and drive it).
+`panes state` says what you have on every pane, under `agentAccess`; a Private
+pane of the owner's appears there as an empty shape. A refusal names the pane's
+level and the command to ask for more:
+
+```sh
+"$TOWNMOUSE_PANES_CLI" pane request <pane-id> --level view|control --message "what you need it for"
+```
+
+The ask is shown on that pane, and the command waits for the answer (up to two
+minutes; `--timeout` changes it, `--no-wait` returns at once, `--cancel`
+withdraws it). It exits 0 when the owner gives access, 3 while the answer is
+still waiting, and 5 when the owner says Not now. A pane the owner just said Not
+now to cannot be asked about for five minutes. To show the owner one of your own
+panes, report it with `pane status` and bring it forward with `panes active`.
 
 `pane exec` runs one non-interactive command as a tracked job and returns its id,
 status, exit code, and output; `pane job` reads it again. `pane run` types into
@@ -364,16 +394,31 @@ agent work in the pane workspace, use the injected environment and
   against a process that already has unrestricted access to the host.
 - Grants protect cooperative API clients. They do not protect against a hostile
   process with host access.
+- On the pane workspace, a pane the person opens is Private to agents until they
+  grant View only or Allow control from that pane's header. The server enforces
+  it on every route, not only in the page: an agent cannot read, type into,
+  move, resize or close a Private pane, and sees none of its title, address,
+  folder or output. What an agent has on a pane is stated in every state
+  response (`agentAccess`). An agent's own panes, and the Orchestrator pane, are
+  every agent's to use.
+- The server tells the owner's page from an agent by the key each presents,
+  never by a field in the request. The page is handed its own key once, by a
+  route that answers only a real page navigation; agents hold the workspace
+  token. Neither is asked for the other.
 - Browser sessions and grants live in memory. Restarting the server closes them;
   saved browser profiles and seamless session persistence are not implemented.
+  The pane layout survives a restart; the grants on your panes do not, so your
+  panes come back Private and an agent asks again.
 - Browser audio, native file-picker and download dialogs, extensions, and
   password-manager integration are not provided. Dropped files use the
   attachment path above.
 - The browser viewer is image-based: it is remote interaction, not a native DOM
   exposed to the viewer's assistive technology.
-- Password fields are never returned in an element catalog, including to
-  view-only grants. The agent can focus and type into them without reading the
-  value.
+- A password field's value never comes back from a page, on any route: not in an
+  element catalog, not in the result of a click or of typing, not in the report
+  of the focused field, and a password field cannot be waited on. An agent can
+  focus and type into one without reading it, and the page still receives what
+  was typed.
 
 ### Your data (Or: The files that stay yours)
 

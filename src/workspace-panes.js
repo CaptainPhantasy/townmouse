@@ -75,6 +75,23 @@ function installWorkspacePanes(app, browserWorkspace, options = {}) {
   // Attachment uploads are owner-gated at the page boundary, but a terminal
   // agent inside the workspace presents this scoped pane token instead.
   app.locals.townmousePaneToken = token;
+
+  // Two keys, two callers. The workspace token is the agents' key: one per
+  // machine, kept on disk, handed to every terminal pane and to the CLI. The
+  // page key is the owner's: minted per server run, never written anywhere,
+  // and handed once, by the cookie-proven bootstrap route, to the person's
+  // page. Who is asking is read from the key a request presents, never from a
+  // field in its body, so an agent that sends createdBy: "human" stays an agent.
+  const pageKey = crypto.randomBytes(32).toString('hex');
+  // What an agent has on a pane, lowest first. The words are the terminal
+  // surface's: Private, View only, Allow control.
+  const ACCESS = { private: 0, view: 1, control: 2 };
+  const ACCESS_LABEL = { private: 'Private', view: 'View only', control: 'Allow control' };
+  // An unanswered ask clears itself, and one the owner declined may not be
+  // repeated at once, so a person who was away does not find a pile of prompts.
+  const ACCESS_REQUEST_TTL_MS = 5 * 60 * 1000;
+  const ACCESS_DECLINE_TTL_MS = 5 * 60 * 1000;
+
   const stateDir = process.env.TOWNMOUSE_STATE_DIR || path.join(os.homedir(), '.townmouse');
   const stateFile = path.join(stateDir, 'workspace.json');
 
@@ -84,10 +101,15 @@ function installWorkspacePanes(app, browserWorkspace, options = {}) {
   let activePaneId = null;
   let restored = false;
   let savedWorkspace = false;
+  let olderWorkspace = false;
   let restorePromise = null;
   let saveTimer = null;
   let shuttingDown = false;
   let activeStreams = 0;
+  // Each state answer is numbered as it is built. A page that has a newer
+  // answer ignores an older one still on the wire, so what the person just
+  // changed cannot flash back for a moment.
+  let stateSeq = 0;
 
   const id = (prefix) => prefix + '_' + crypto.randomBytes(6).toString('hex');
   const route = (fn) => async (req, res) => {
@@ -103,12 +125,128 @@ function installWorkspacePanes(app, browserWorkspace, options = {}) {
     if (req.body == null) req.body = {};
     next();
   });
-  const auth = (req, res, next) => {
+  // Length is compared first so a wrong-length guess cannot throw inside the
+  // constant-time comparison; both keys are fixed-length hex.
+  const sameSecret = (supplied, secret) => {
+    if (typeof supplied !== 'string') return false;
+    const given = Buffer.from(supplied);
+    const held = Buffer.from(secret);
+    return given.length === held.length && crypto.timingSafeEqual(given, held);
+  };
+  // 'owner' is the person's page. 'agent' is anything holding the workspace token.
+  const callerOf = (req) => {
+    if (sameSecret(req.get('X-Townmouse-Owner'), pageKey)) return 'owner';
     const supplied = req.get('X-Townmouse-Token') || (req.get('Authorization') || '').replace(/^Bearer\s+/i, '');
-    if (supplied !== token) { res.status(403).json({ error: 'Workspace token required.' }); return; }
+    return sameSecret(supplied, token) ? 'agent' : null;
+  };
+  const auth = (req, res, next) => {
+    const caller = callerOf(req);
+    // The code lets the page tell a stale key (the server restarted) from any
+    // other refusal, and renew its session without bothering the person.
+    if (!caller) { res.status(403).json({ error: 'Workspace token required.', code: 'UNKNOWN_KEY' }); return; }
+    req.caller = caller;
     next();
   };
   const tabOf = (pane) => tabs.get(pane.tabId) || null;
+
+  // ── Who may do what on a pane ─────────────────────────────────────────────
+  //
+  // A pane belongs to whoever asked for it: the owner's page, or an agent
+  // through the CLI or the API. The owner may do anything. An agent has
+  // control of a pane an agent opened, and exactly the grant the owner has
+  // given on one of the owner's own panes: nothing (Private), reading (View
+  // only), or reading and driving (Allow control). Everything below is
+  // enforced here, in the routes, so hiding a control in a page changes
+  // nothing about what a request can do.
+
+  function refuse(status, code, message, extra = {}) {
+    throw Object.assign(new Error(message), { status, body: { error: message, code, ...extra } });
+  }
+
+  // What an agent currently has on a pane. The same object is put on every
+  // pane in every state response, so the page and the CLI cannot disagree
+  // with the routes.
+  function agentAccess(pane) {
+    const level = pane.createdBy === 'agent' ? 'control' : pane.grant;
+    return { level, label: ACCESS_LABEL[level] };
+  }
+
+  function hasAccess(pane, caller, need) {
+    if (!pane) return false;
+    if (caller === 'owner') return true;
+    return ACCESS[agentAccess(pane).level] >= ACCESS[need];
+  }
+
+  // A refusal names the pane's level and the one command that asks the owner
+  // for more, so an agent's next step is never a guess.
+  function requireAccess(pane, caller, need) {
+    if (hasAccess(pane, caller, need)) return;
+    const access = agentAccess(pane);
+    const ask = `panes pane request ${pane.id} --level ${need}`;
+    if (access.level === 'private') {
+      refuse(403, 'PANE_PRIVATE',
+        `This pane is Private: the owner has not given an agent access. Ask for it: ${ask}`, { paneId: pane.id, agentAccess: access });
+    }
+    refuse(403, 'PANE_VIEW_ONLY',
+      `The owner gave an agent View only on this pane. Ask for control: ${ask}`, { paneId: pane.id, agentAccess: access });
+  }
+
+  // Some things are the owner's alone on the owner's own panes, whatever an
+  // agent has been given: ending the pane, resizing it, and changing the grant.
+  function requireOwner(pane, caller, verb) {
+    if (caller === 'owner' || pane.createdBy === 'agent') return;
+    refuse(403, 'OWNER_ONLY', `Only the owner can ${verb} one of the owner's panes.`, { paneId: pane.id, agentAccess: agentAccess(pane) });
+  }
+
+  function paneOr404(paneId) {
+    const pane = panes.get(paneId);
+    if (!pane) refuse(404, 'PANE_NOT_FOUND', 'Pane not found.');
+    return pane;
+  }
+
+  function tabOr404(tabId) {
+    const tab = tabs.get(tabId);
+    if (!tab) refuse(404, 'TAB_NOT_FOUND', 'Workspace tab not found.');
+    return tab;
+  }
+
+  // A pending ask, or null once it has waited long enough for an answer.
+  function currentRequest(pane) {
+    const request = pane.accessRequest;
+    if (!request) return null;
+    if (Date.now() - request.at > ACCESS_REQUEST_TTL_MS) {
+      pane.accessRequest = null;
+      return null;
+    }
+    return {
+      level: request.level,
+      label: ACCESS_LABEL[request.level],
+      message: request.message,
+      at: request.at,
+      expiresAt: request.at + ACCESS_REQUEST_TTL_MS
+    };
+  }
+
+  // "Not now" means the owner does not want to be asked about this pane for a
+  // while, whatever the level: a smaller or a larger ask both wait.
+  function recentlyDeclined(pane) {
+    const declined = pane.accessDeclined;
+    return Boolean(declined && Date.now() - declined.at <= ACCESS_DECLINE_TTL_MS);
+  }
+
+  // Changing the grant ends what an agent already holds on the pane, the way
+  // the terminal surface rotates a connection token: an output stream an agent
+  // is reading closes, and the long routes (waits, a queued action, a job that
+  // is being waited on) look again before they answer.
+  function setGrant(pane, level) {
+    const wasControl = ACCESS[agentAccess(pane).level];
+    pane.grant = level;
+    pane.accessRequest = null;
+    if (pane.kind === 'browser' && pane.browserId) browserWorkspace.grant(pane.browserId, level);
+    if (ACCESS[level] < wasControl) {
+      for (const stream of [...pane.streams]) if (stream.paneViewer === 'agent') stream.endPaneStream?.();
+    }
+  }
 
   function createTab(title, createdBy = 'human') {
     if (tabs.size >= MAX_TABS) {
@@ -227,10 +365,16 @@ function installWorkspacePanes(app, browserWorkspace, options = {}) {
     if (kind !== 'browser' && [...panes.values()].filter((pane) => pane.kind === 'terminal').length >= MAX_TERMINAL_PANES) {
       throw Object.assign(new Error('Close a terminal pane before opening another.'), { status: 409 });
     }
+    // createdBy is decided by the caller of this function from who asked, and
+    // is never taken from a request body: the routes pass the key's owner.
     const pane = {
       id: id('p'), tabId, kind: kind === 'browser' ? 'browser' : 'terminal',
       title: opts.title || '', titleLocked: Boolean(opts.title), url: '', browserId: null, pty: null,
       createdBy: opts.createdBy === 'agent' ? 'agent' : 'human',
+      // The owner's panes start Private. A grant lives in memory only: after a
+      // restart the panes come back empty, so an agent asks again rather than
+      // inheriting access given to something that no longer exists.
+      grant: 'private', accessRequest: null, accessDeclined: null,
       cwd: opts.cwd || null,
       buffer: '', bufferStart: 0, totalOffset: 0, streams: new Set(),
       cols: clampCols(opts.cols), rows: clampRows(opts.rows), exited: false,
@@ -239,7 +383,9 @@ function installWorkspacePanes(app, browserWorkspace, options = {}) {
       agentState: null, agentMessage: '', agentStateAt: null
     };
     if (pane.kind === 'browser') {
-      const browser = await browserWorkspace.create('agent', opts.url);
+      // The page session records the same truth: an agent's pane is an agent
+      // context; one of the owner's panes is the owner's, and takes the grant.
+      const browser = await browserWorkspace.create(pane.createdBy === 'agent' ? 'agent' : 'human', opts.url);
       tab = tabs.get(tabId);
       if (!tab) {
         await browserWorkspace.close(browser.id).catch(() => {});
@@ -282,7 +428,9 @@ function installWorkspacePanes(app, browserWorkspace, options = {}) {
       ? Math.max(0, activeTab.panes.findIndex((pane) => pane.id === activePaneId))
       : 0;
     const payload = {
-      version: 1,
+      // Version 2 is the first that can be trusted for ownership: it records
+      // who asked for each pane, as the server decided it.
+      version: 2,
       savedAt: new Date().toISOString(),
       activeTabIndex: activeIndex,
       activePaneIndex,
@@ -312,6 +460,9 @@ function installWorkspacePanes(app, browserWorkspace, options = {}) {
     catch (_) { return; }
     if (!saved || !Array.isArray(saved.tabs)) return;
     savedWorkspace = true;
+    // Written before ownership could be trusted; it is saved again in the
+    // current form once it has been read, so the migration happens once.
+    olderWorkspace = Number(saved.version || 1) < 2;
     for (const savedTab of saved.tabs.slice(0, MAX_TABS)) {
       const tab = createTab(
         typeof savedTab.title === 'string' ? savedTab.title : 'Workspace',
@@ -325,12 +476,22 @@ function installWorkspacePanes(app, browserWorkspace, options = {}) {
           const savedUrl = typeof savedPane.url === 'string' && savedPane.url !== 'about:blank'
             ? savedPane.url
             : undefined;
+          // Whose pane it is comes back with it. An agent's pane stays the
+          // agents' to use after a restart; one of the owner's comes back
+          // Private, because its grant was given to a pane that no longer
+          // exists. Before version 2 the seeded Orchestrator pane was recorded
+          // as the owner's, since nothing told the two apart: it is the place
+          // the agents work in, so an older workspace gets it back as theirs.
+          const legacyOrchestrator = Number(saved.version || 1) < 2 &&
+            savedPane.title === 'Orchestrator' && savedPane.kind !== 'browser' &&
+            savedPane.createdBy !== 'agent';
           await createPane(tab.id, savedPane.kind === 'browser' ? 'browser' : 'terminal', {
             title: typeof savedPane.title === 'string' ? savedPane.title : undefined,
             url: savedUrl,
             cwd: typeof savedPane.cwd === 'string' ? savedPane.cwd : undefined,
             cols: savedPane.cols,
-            rows: savedPane.rows
+            rows: savedPane.rows,
+            createdBy: legacyOrchestrator || savedPane.createdBy === 'agent' ? 'agent' : 'human'
           });
         } catch (_) { /* one bad pane must not lose the rest of the workspace */ }
       }
@@ -344,7 +505,20 @@ function installWorkspacePanes(app, browserWorkspace, options = {}) {
     activePaneId = pane ? pane.id : (active.panes[0]?.id || null);
   }
 
-  function serializePane(pane) {
+  // A pane as a caller may see it. The owner sees everything. An agent is
+  // shown the shape of a Private pane, and nothing in it: no title, address,
+  // working directory or status, only what an agent has and whether an ask of
+  // its own is waiting. So the agent can count the panes and ask about one,
+  // and cannot learn what the person is doing there.
+  function serializePane(pane, viewer = 'owner') {
+    const access = agentAccess(pane);
+    const request = currentRequest(pane);
+    if (viewer === 'agent' && pane.createdBy === 'human' && access.level === 'private') {
+      return {
+        id: pane.id, tabId: pane.tabId, kind: pane.kind, createdBy: 'human',
+        agentAccess: access, accessRequest: request, redacted: true
+      };
+    }
     if (pane.kind === 'browser' && pane.browserId) {
       const browser = browserWorkspace.get(pane.browserId);
       if (browser) {
@@ -399,7 +573,11 @@ function installWorkspacePanes(app, browserWorkspace, options = {}) {
         startedAt: latestJob.startedAt,
         endedAt: latestJob.endedAt
       } : null,
+      // createdBy says whose pane it is; agentAccess says what an agent has on
+      // it now; accessRequest is an agent's unanswered ask.
       createdBy: pane.createdBy,
+      agentAccess: access,
+      accessRequest: request,
       active: pane.id === activePaneId
     };
   }
@@ -425,15 +603,20 @@ function installWorkspacePanes(app, browserWorkspace, options = {}) {
     }
     return payload;
   }
-  function serializeTab(tab) {
-    return { id: tab.id, title: tab.title, createdBy: tab.createdBy || 'human', active: tab.id === activeTabId, panes: tab.panes.map(serializePane) };
+  function serializeTab(tab, viewer = 'owner') {
+    return { id: tab.id, title: tab.title, createdBy: tab.createdBy || 'human', active: tab.id === activeTabId, panes: tab.panes.map((pane) => serializePane(pane, viewer)) };
   }
-  function state() {
+  // viewer tells the caller how the server sees it, so a page whose key has
+  // gone stale (the server restarted) knows to renew it instead of quietly
+  // drawing an agent's view of the person's own panes.
+  function state(viewer = 'owner') {
     return {
       host: os.hostname().replace(/\.local$/i, '').toLowerCase(),
       epoch,
+      seq: ++stateSeq,
       restored,
-      tabs: [...tabs.values()].map(serializeTab),
+      viewer,
+      tabs: [...tabs.values()].map((tab) => serializeTab(tab, viewer)),
       activeTabId, activePaneId,
       limits: { maxTabs: MAX_TABS, maxPanesPerTab: MAX_PANES_PER_TAB, maxTerminalPanes: MAX_TERMINAL_PANES }
     };
@@ -446,9 +629,17 @@ function installWorkspacePanes(app, browserWorkspace, options = {}) {
         .catch(() => { /* corrupt state is not fatal */ })
         .then(async () => {
           restored = true;
+          if (olderWorkspace) {
+            olderWorkspace = false;
+            await saveState().catch(() => { /* the next change retries */ });
+          }
           if (savedWorkspace || tabs.size) return;
           const tab = createTab('Workspace 1');
-          const pane = await createPane(tab.id, 'terminal', { title: 'Orchestrator' });
+          // The Orchestrator pane is the place an agent works in: the person
+          // starts one there, and it reports and runs from inside it. It is
+          // the agents' pane from the first moment; what the person adds is
+          // theirs.
+          const pane = await createPane(tab.id, 'terminal', { title: 'Orchestrator', createdBy: 'agent' });
           activeTabId = tab.id;
           activePaneId = pane.id;
         });
@@ -635,9 +826,11 @@ function installWorkspacePanes(app, browserWorkspace, options = {}) {
     const site = req.get('Sec-Fetch-Site');
     if (site && site !== 'same-origin' && site !== 'none') throw Object.assign(new Error('Owner page required.'), { status: 403 });
     await ensureInitial();
-    res.json({ token, state: state(), api: apiUrl });
+    // ownerKey is the page's own key for this server run. The page sends it
+    // from here on; it never needs the agents' token.
+    res.json({ token, ownerKey: pageKey, state: state('owner'), api: apiUrl });
   }));
-  app.get('/api/panes/state', auth, route(async (req, res) => { await ensureInitial(); res.json(state()); }));
+  app.get('/api/panes/state', auth, route(async (req, res) => { await ensureInitial(); res.json(state(req.caller)); }));
 
   // The instruction sheet an agent gets when it connects. It describes the
   // tools and this connection's permissions; it never enlarges them.
@@ -656,7 +849,10 @@ function installWorkspacePanes(app, browserWorkspace, options = {}) {
   }));
   app.post('/api/panes/tabs', auth, route(async (req, res) => {
     await ensureInitial();
-    const createdBy = req.body.createdBy === 'agent' ? 'agent' : 'human';
+    // The key that asks decides whose tab it is. createdBy in the body is
+    // ignored: it was how a client described itself, and trusting it let an
+    // agent label a tab as the owner's.
+    const createdBy = req.caller === 'owner' ? 'human' : 'agent';
     const tab = createTab(typeof req.body.title === 'string' ? req.body.title.slice(0, 80) : '', createdBy);
     const activate = req.body.activate === true || (createdBy === 'human' && req.body.activate !== false);
     if (activate) {
@@ -664,11 +860,15 @@ function installWorkspacePanes(app, browserWorkspace, options = {}) {
       activePaneId = tab.panes[0]?.id || null;
       scheduleSave();
     }
-    res.json(serializeTab(tab));
+    res.json(serializeTab(tab, req.caller));
   }));
   app.delete('/api/panes/tabs/:id', auth, route(async (req, res) => {
-    const tab = tabs.get(req.params.id);
-    if (!tab) { res.status(404).json({ error: 'Workspace tab not found.' }); return; }
+    const tab = tabOr404(req.params.id);
+    // Closing a tab ends every pane in it, and one of the owner's panes is
+    // the owner's to end however much an agent has been given on it.
+    if (req.caller !== 'owner' && tab.panes.some((pane) => pane.createdBy === 'human')) {
+      refuse(403, 'OWNER_ONLY', "This tab holds one of the owner's panes, so only the owner can close it.", { tabId: tab.id });
+    }
     for (const pane of [...tab.panes]) closePane(pane);
     tabs.delete(tab.id);
     if (activeTabId === tab.id) {
@@ -677,20 +877,22 @@ function installWorkspacePanes(app, browserWorkspace, options = {}) {
       activePaneId = next?.panes[0]?.id || null;
     }
     scheduleSave();
-    res.json({ closed: true, state: state() });
+    res.json({ closed: true, state: state(req.caller) });
   }));
   app.post('/api/panes/tabs/:id/panes', auth, route(async (req, res) => {
     await ensureInitial();
+    // A pane belongs to whoever opens it: the owner's page or an agent's key.
+    // An agent may add a pane of its own beside the owner's; it reads nothing
+    // by doing so.
     const pane = await createPane(req.params.id, req.body.kind, {
       url: req.body.url, cwd: req.body.cwd, title: req.body.title,
       cols: req.body.cols, rows: req.body.rows, start: req.body.start,
-      createdBy: req.body.createdBy
+      createdBy: req.caller === 'owner' ? 'human' : 'agent'
     });
-    res.json(serializePane(pane));
+    res.json(serializePane(pane, req.caller));
   }));
   app.post('/api/panes/panes/:id/status', auth, route(async (req, res) => {
-    const pane = panes.get(req.params.id);
-    if (!pane || pane.kind !== 'terminal') { res.status(400).json({ error: 'Terminal pane required.' }); return; }
+    const pane = terminalPane(req.params.id, req.caller, 'control');
     const state = String(req.body.state || '').toLowerCase();
     if (!['working', 'blocked', 'idle', 'done', 'unknown'].includes(state)) {
       res.status(400).json({ error: 'State must be working, blocked, idle, done, or unknown.' });
@@ -700,11 +902,10 @@ function installWorkspacePanes(app, browserWorkspace, options = {}) {
     pane.agentMessage = String(req.body.message || '').slice(0, 1000);
     pane.agentStateAt = Date.now();
     scheduleSave();
-    res.json(serializePane(pane));
+    res.json(serializePane(pane, req.caller));
   }));
   app.post('/api/panes/panes/:id/start', auth, route(async (req, res) => {
-    const pane = panes.get(req.params.id);
-    if (!pane || pane.kind !== 'terminal') { res.status(400).json({ error: 'Terminal pane required.' }); return; }
+    const pane = terminalPane(req.params.id, req.caller, 'control');
     if (pane.exited) { res.status(409).json({ error: 'Terminal pane has exited.' }); return; }
     if (!pane.pty) {
       pane.cols = clampCols(req.body.cols);
@@ -712,52 +913,144 @@ function installWorkspacePanes(app, browserWorkspace, options = {}) {
       startPanePty(pane);
       scheduleSave();
     }
-    res.json(serializePane(pane));
+    res.json(serializePane(pane, req.caller));
   }));
   app.post('/api/panes/tabs/:id/reorder', auth, route(async (req, res) => {
-    const tab = tabs.get(req.params.id);
-    if (!tab) { res.status(404).json({ error: 'Workspace tab not found.' }); return; }
+    const tab = tabOr404(req.params.id);
     const from = tab.panes.findIndex((pane) => pane.id === req.body.paneId);
     if (from < 0) { res.status(404).json({ error: 'Pane not found in this tab.' }); return; }
+    // An agent may arrange its own panes, not the owner's.
+    requireOwner(tab.panes[from], req.caller, 'move');
     const to = Math.max(0, Math.min(tab.panes.length - 1, Math.round(Number(req.body.index))));
-    if (!Number.isFinite(to) || to === from) { res.json(state()); return; }
+    if (!Number.isFinite(to) || to === from) { res.json(state(req.caller)); return; }
     const [pane] = tab.panes.splice(from, 1);
     tab.panes.splice(to, 0, pane);
     scheduleSave();
-    res.json(state());
+    res.json(state(req.caller));
   }));
   app.delete('/api/panes/panes/:id', auth, route(async (req, res) => {
-    const pane = panes.get(req.params.id);
-    if (!pane) { res.status(404).json({ error: 'Pane not found.' }); return; }
+    const pane = paneOr404(req.params.id);
+    requireOwner(pane, req.caller, 'close');
     closePane(pane);
-    res.json({ closed: true, state: state() });
+    res.json({ closed: true, state: state(req.caller) });
   }));
   app.post('/api/panes/active', auth, route(async (req, res) => {
+    // What is active is what the person is looking at and typing into. An
+    // agent may bring one of its own panes forward to show it; it may not
+    // move the person onto one of the owner's panes.
+    const pane = req.body.paneId ? panes.get(req.body.paneId) : null;
+    const tab = req.body.tabId ? tabs.get(req.body.tabId) : null;
+    if (req.caller !== 'owner') {
+      if (pane && pane.createdBy === 'human') requireOwner(pane, req.caller, 'bring');
+      if (tab && !tab.panes.some((candidate) => candidate.createdBy === 'agent')) {
+        refuse(403, 'OWNER_ONLY', "This tab holds only the owner's panes, so only the owner can switch to it.", { tabId: tab.id });
+      }
+    }
     if (req.body.tabId && tabs.has(req.body.tabId)) activeTabId = req.body.tabId;
     if (req.body.paneId && panes.has(req.body.paneId)) activePaneId = req.body.paneId;
     scheduleSave();
-    res.json(state());
+    res.json(state(req.caller));
   }));
+
+  // ── The grant, and the one way an agent asks for it ──────────────────────
+
+  // Only the owner changes what an agent may do on one of the owner's panes.
+  // Setting a level also answers any pending ask, and lowering one ends what
+  // agents already hold on the pane (see setGrant).
+  app.post('/api/panes/panes/:id/permission', auth, route(async (req, res) => {
+    const pane = paneOr404(req.params.id);
+    if (req.caller !== 'owner') refuse(403, 'OWNER_ONLY', 'Only the owner can change what an agent may do on a pane.', { paneId: pane.id, agentAccess: agentAccess(pane) });
+    if (pane.createdBy === 'agent') refuse(409, 'AGENT_PANE', 'An agent opened this pane, so agents always have control of it. To keep a pane private, open one of your own.', { paneId: pane.id });
+    const level = String(req.body.permission || '');
+    if (!Object.hasOwn(ACCESS, level)) { res.status(400).json({ error: 'Agent access must be private, view, or control.' }); return; }
+    setGrant(pane, level);
+    res.json(state(req.caller));
+  }));
+
+  // An agent asks for access to one of the owner's panes. The ask appears on
+  // that pane for the owner to answer. It clears itself unanswered, and a pane
+  // the owner just said not now to cannot be asked about for a while.
+  app.post('/api/panes/panes/:id/request-access', auth, route(async (req, res) => {
+    const pane = paneOr404(req.params.id);
+    if (req.caller === 'owner') refuse(403, 'AGENT_ONLY', 'The owner does not ask: set the pane\'s agent access instead.', { paneId: pane.id });
+    if (pane.createdBy === 'agent') refuse(409, 'AGENT_PANE', 'Agents already have control of this pane; there is nothing to ask for.', { paneId: pane.id });
+    const level = String(req.body.level || '');
+    if (!Object.hasOwn(ACCESS, level) || level === 'private') { res.status(400).json({ error: 'Ask for view or control.' }); return; }
+    const access = agentAccess(pane);
+    if (ACCESS[access.level] >= ACCESS[level]) {
+      refuse(409, 'ALREADY_GRANTED', `Agents already have ${access.label} on this pane; there is nothing to ask for.`, { paneId: pane.id, agentAccess: access });
+    }
+    const pending = currentRequest(pane);
+    if (pending && ACCESS[pending.level] >= ACCESS[level]) {
+      // The same ask, or a smaller one, is already waiting: one prompt per pane.
+      res.json(serializePane(pane, req.caller));
+      return;
+    }
+    if (recentlyDeclined(pane)) {
+      refuse(409, 'DECLINED', `The owner said not now to ${ACCESS_LABEL[pane.accessDeclined.level]} on this pane a moment ago, so this pane cannot be asked about yet. Finish without it, or wait for the owner to change what an agent may do there.`, { paneId: pane.id, agentAccess: access });
+    }
+    const message = String(req.body.message || '').replace(/\s+/g, ' ').trim().slice(0, 300);
+    pane.accessRequest = { level, message, at: Date.now() };
+    res.json(serializePane(pane, req.caller));
+  }));
+
+  // The owner dismisses an ask ("not now": the grant is left as it is), or an
+  // agent withdraws its own.
+  app.delete('/api/panes/panes/:id/request-access', auth, route(async (req, res) => {
+    const pane = paneOr404(req.params.id);
+    if (req.caller === 'owner' && pane.accessRequest) {
+      pane.accessDeclined = { level: pane.accessRequest.level, at: Date.now() };
+    }
+    pane.accessRequest = null;
+    res.json(serializePane(pane, req.caller));
+  }));
+
+  // ── Browser panes ────────────────────────────────────────────────────────
+  //
+  // Reading a page (the picture, the catalog, the text, a wait) needs View
+  // only. Moving it (an address, an action, a dialog, its size) needs Allow
+  // control. Each route checks before the work and again after it, because a
+  // grant can be lowered while a capture or a wait is running.
+
+  // Lookup in the order that tells an agent least: a missing pane, then
+  // whether this caller may use it, and only then whether it is a browser.
+  function browserPane(paneId, caller, need) {
+    const pane = paneOr404(paneId);
+    requireAccess(pane, caller, need);
+    if (pane.kind !== 'browser') throw Object.assign(new Error('Browser pane required.'), { status: 400 });
+    return pane;
+  }
+  function terminalPane(paneId, caller, need) {
+    const pane = paneOr404(paneId);
+    requireAccess(pane, caller, need);
+    if (pane.kind !== 'terminal') throw Object.assign(new Error('Terminal pane required.'), { status: 400 });
+    return pane;
+  }
+
   app.post('/api/panes/panes/:id/url', auth, route(async (req, res) => {
-    const pane = panes.get(req.params.id);
-    if (!pane || pane.kind !== 'browser') { res.status(400).json({ error: 'Browser pane required.' }); return; }
+    const pane = browserPane(req.params.id, req.caller, 'control');
     const browser = await browserWorkspace.navigate(pane.browserId, req.body.url);
+    requireAccess(pane, req.caller, 'control');
     pane.url = browser.url;
     if (!pane.titleLocked) pane.title = browser.title || pane.title;
     scheduleSave();
-    res.json(serializePane(pane));
+    res.json(serializePane(pane, req.caller));
   }));
   app.post('/api/panes/panes/:id/browser/action', auth, route(async (req, res) => {
-    const pane = panes.get(req.params.id);
-    if (!pane || pane.kind !== 'browser') { res.status(400).json({ error: 'Browser pane required.' }); return; }
-    const outcome = await browserWorkspace.action(pane.browserId, req.body.action, req.body);
+    const pane = browserPane(req.params.id, req.caller, 'control');
+    const outcome = await browserWorkspace.action(pane.browserId, req.body.action, req.body, {
+      // Actions queue behind captures and navigations. This is checked again
+      // inside the queue, so a grant lowered a moment ago stops the action.
+      authorize: () => requireAccess(pane, req.caller, 'control')
+    });
+    requireAccess(pane, req.caller, 'control');
     pane.url = outcome.url;
     if (!pane.titleLocked) pane.title = outcome.title || pane.title;
     if (!['click', 'type', 'key', 'scroll', 'select', 'setValue', 'selectAt', 'setValueAt', 'hover', 'drag'].includes(req.body.action)) scheduleSave();
     // The action result is nested so it cannot be mistaken for the pane's
     // program status; those are three different meanings of "status".
     res.status(outcome.httpStatus || 200).json({
-      ...serializePane(pane),
+      ...serializePane(pane, req.caller),
       // Flat `control` stays for the human viewer's picker overlay.
       control: outcome.control || null,
       action: {
@@ -772,21 +1065,21 @@ function installWorkspacePanes(app, browserWorkspace, options = {}) {
     });
   }));
   app.post('/api/panes/panes/:id/browser/reopen', auth, route(async (req, res) => {
-    const pane = panes.get(req.params.id);
-    if (!pane || pane.kind !== 'browser') { res.status(400).json({ error: 'Browser pane required.' }); return; }
+    const pane = browserPane(req.params.id, req.caller, 'control');
     const previous = pane.browserId;
-    const browser = await browserWorkspace.create('agent', req.body.url);
+    const browser = await browserWorkspace.create(pane.createdBy === 'agent' ? 'agent' : 'human', req.body.url);
+    browserWorkspace.grant(browser.id, agentAccess(pane).level);
     pane.browserId = browser.id;
     pane.url = browser.url && browser.url !== 'about:blank' ? browser.url : 'about:blank';
     if (!pane.titleLocked) pane.title = browser.title || 'Browser';
     if (previous) await browserWorkspace.close(previous).catch(() => {});
     scheduleSave();
-    res.json(serializePane(pane));
+    res.json(serializePane(pane, req.caller));
   }));
   app.post('/api/panes/panes/:id/browser/dialog', auth, route(async (req, res) => {
-    const pane = panes.get(req.params.id);
-    if (!pane || pane.kind !== 'browser') { res.status(400).json({ error: 'Browser pane required.' }); return; }
+    const pane = browserPane(req.params.id, req.caller, 'control');
     const browser = await browserWorkspace.respondDialog(pane.browserId, req.body.action, req.body.text);
+    requireAccess(pane, req.caller, 'view');
     res.json(browser);
   }));
   // A viewer sends `watch`: `watch=1` while its pane is on screen (the request
@@ -794,50 +1087,53 @@ function installWorkspacePanes(app, browserWorkspace, options = {}) {
   // address and page prompt only. Without `watch` a picture is taken for the
   // caller there and then; an agent's `observe` takes its own, separately.
   app.get('/api/panes/panes/:id/browser/snapshot', auth, route(async (req, res) => {
-    const pane = panes.get(req.params.id);
-    if (!pane || pane.kind !== 'browser') { res.status(400).json({ error: 'Browser pane required.' }); return; }
+    const pane = browserPane(req.params.id, req.caller, 'view');
     const snap = await browserWorkspace.snapshot(pane.browserId, browserWorkspace.viewerRequest(req, res));
     if (!snap) return; // The viewer went away while its request waited.
+    requireAccess(pane, req.caller, 'view');
     pane.url = snap.url;
     if (!pane.titleLocked) pane.title = snap.title || pane.title;
     res.json(snap);
   }));
   app.get('/api/panes/panes/:id/browser/observe', auth, route(async (req, res) => {
-    const pane = panes.get(req.params.id);
-    if (!pane || pane.kind !== 'browser') { res.status(400).json({ error: 'Browser pane required.' }); return; }
+    const pane = browserPane(req.params.id, req.caller, 'view');
     const observed = await browserWorkspace.observe(pane.browserId, {
       elements: req.query.elements === '1' || req.query.elements === 'true',
       max: req.query.max
     });
+    requireAccess(pane, req.caller, 'view');
     pane.url = observed.url;
     if (!pane.titleLocked) pane.title = observed.title || pane.title;
     res.json(observed);
   }));
   app.get('/api/panes/panes/:id/browser/elements', auth, route(async (req, res) => {
-    const pane = panes.get(req.params.id);
-    if (!pane || pane.kind !== 'browser') { res.status(400).json({ error: 'Browser pane required.' }); return; }
+    const pane = browserPane(req.params.id, req.caller, 'view');
     const catalogued = await browserWorkspace.elements(pane.browserId, { max: req.query.max });
+    requireAccess(pane, req.caller, 'view');
     pane.url = catalogued.url;
     if (!pane.titleLocked) pane.title = catalogued.title || pane.title;
     res.json(catalogued);
   }));
   app.post('/api/panes/panes/:id/browser/wait', auth, route(async (req, res) => {
-    const pane = panes.get(req.params.id);
-    if (!pane || pane.kind !== 'browser') { res.status(400).json({ error: 'Browser pane required.' }); return; }
-    res.json(await browserWorkspace.wait(pane.browserId, req.body || {}));
+    const pane = browserPane(req.params.id, req.caller, 'view');
+    const waited = await browserWorkspace.wait(pane.browserId, req.body || {}, {
+      interrupted: () => !hasAccess(pane, req.caller, 'view')
+    });
+    requireAccess(pane, req.caller, 'view');
+    res.json(waited);
   }));
   app.post('/api/panes/panes/:id/browser/sizing', auth, route(async (req, res) => {
-    const pane = panes.get(req.params.id);
-    if (!pane || pane.kind !== 'browser') { res.status(400).json({ error: 'Browser pane required.' }); return; }
+    const pane = browserPane(req.params.id, req.caller, 'control');
     const size = await browserWorkspace.sizing(pane.browserId, req.body.mode, req.body);
+    requireAccess(pane, req.caller, 'view');
     res.json(size);
   }));
   app.get('/api/panes/panes/:id/browser/content', auth, route(async (req, res) => {
-    const pane = panes.get(req.params.id);
-    if (!pane || pane.kind !== 'browser') { res.status(400).json({ error: 'Browser pane required.' }); return; }
+    const pane = browserPane(req.params.id, req.caller, 'view');
     const browser = browserWorkspace.get(pane.browserId);
     if (!browser) { res.status(404).json({ error: 'Browser pane no longer exists.' }); return; }
     const info = await browserWorkspace.content(pane.browserId, { limit: req.query.limit });
+    requireAccess(pane, req.caller, 'view');
     res.json({
       url: info.url,
       title: info.title || browser.title || pane.title,
@@ -848,10 +1144,18 @@ function installWorkspacePanes(app, browserWorkspace, options = {}) {
       frames: info.frames
     });
   }));
+  // ── Terminal panes ────────────────────────────────────────────────────────
+  //
+  // Reading a terminal (the stream, the buffer, screen text, a wait, a job's
+  // output) needs View only. Writing to it (input, keys, a typed line, a job,
+  // a status) needs Allow control. Resizing and closing stay the owner's.
+
   app.get('/api/panes/panes/:id/stream', auth, (req, res) => {
-    const pane = panes.get(req.params.id);
-    if (!pane || pane.kind !== 'terminal') {
-      res.status(400).json({ error: 'Terminal pane required.' });
+    let pane;
+    try { pane = terminalPane(req.params.id, req.caller, 'view'); }
+    catch (error) {
+      // This route writes its own response, so the refusal is written here.
+      res.status(error.status || 400).json(error.body || { error: error.message });
       return;
     }
     if (activeStreams >= MAX_ACTIVE_STREAMS) {
@@ -872,6 +1176,9 @@ function installWorkspacePanes(app, browserWorkspace, options = {}) {
     // the handshake cannot leak a stream slot forever.
     req.on('close', end);
     res.on('close', end);
+    // Lowering the grant ends the streams agents are reading on this pane.
+    res.paneViewer = req.caller;
+    res.endPaneStream = () => { try { res.end(); } catch (_) { /* already gone */ } end(); };
     res.writeHead(200, {
       'Content-Type': 'text/event-stream',
       'Cache-Control': 'no-store',
@@ -890,21 +1197,20 @@ function installWorkspacePanes(app, browserWorkspace, options = {}) {
     ping.unref?.();
   });
   app.get('/api/panes/panes/:id/read', auth, route(async (req, res) => {
-    const pane = panes.get(req.params.id);
-    if (!pane || pane.kind !== 'terminal') { res.status(400).json({ error: 'Terminal pane required.' }); return; }
+    const pane = terminalPane(req.params.id, req.caller, 'view');
     let since = Math.max(0, Number(req.query.since) || 0);
     if (since < pane.bufferStart) since = pane.bufferStart;
     res.json({ data: pane.buffer.slice(since - pane.bufferStart), offset: pane.totalOffset, exited: pane.exited });
   }));
   app.post('/api/panes/panes/:id/input', auth, route(async (req, res) => {
-    const pane = panes.get(req.params.id);
-    if (!pane || pane.kind !== 'terminal' || !pane.pty) { res.status(400).json({ error: 'Terminal pane required.' }); return; }
+    const pane = terminalPane(req.params.id, req.caller, 'control');
+    if (!pane.pty) { res.status(400).json({ error: 'Terminal pane required.' }); return; }
     pane.pty.write(String(req.body.data ?? ''));
     res.json({ ok: true });
   }));
   app.post('/api/panes/panes/:id/keys', auth, route(async (req, res) => {
-    const pane = panes.get(req.params.id);
-    if (!pane || pane.kind !== 'terminal' || !pane.pty) { res.status(400).json({ error: 'Terminal pane required.' }); return; }
+    const pane = terminalPane(req.params.id, req.caller, 'control');
+    if (!pane.pty) { res.status(400).json({ error: 'Terminal pane required.' }); return; }
     const keys = Array.isArray(req.body.keys) ? req.body.keys : [req.body.key];
     if (!keys.length || keys.length > 32) { res.status(400).json({ error: 'Send between 1 and 32 keys.' }); return; }
     const sequence = keys.map(keySequence).join('');
@@ -913,8 +1219,7 @@ function installWorkspacePanes(app, browserWorkspace, options = {}) {
     res.json({ ok: true, bytes: sequence.length });
   }));
   app.get('/api/panes/panes/:id/wait', auth, route(async (req, res) => {
-    const pane = panes.get(req.params.id);
-    if (!pane || pane.kind !== 'terminal') { res.status(400).json({ error: 'Terminal pane required.' }); return; }
+    const pane = terminalPane(req.params.id, req.caller, 'view');
     const timeout = Math.max(100, Math.min(120000, Number(req.query.timeout) || 30000));
     const since = req.query.since === undefined ? pane.totalOffset : Math.max(0, Number(req.query.since) || 0);
     const match = typeof req.query.match === 'string' ? req.query.match : '';
@@ -963,6 +1268,10 @@ function installWorkspacePanes(app, browserWorkspace, options = {}) {
         res.on('close', () => finish({ aborted: true }));
         const run = async () => {
           while (!finished) {
+            // A wait can hold a caller for two minutes. If the owner takes
+            // the pane back in that time, the wait ends with nothing rather
+            // than answering a question about a pane it may no longer read.
+            if (!hasAccess(pane, req.caller, 'view')) return finish({ aborted: true });
             const data = pane.buffer.slice(Math.max(0, since - pane.bufferStart));
             if (state && pane.agentState === (state === 'unknown' ? null : state)) return snapshot(true, 'state');
             if (match && data.includes(match)) return snapshot(true, 'match');
@@ -987,11 +1296,14 @@ function installWorkspacePanes(app, browserWorkspace, options = {}) {
       if (!res.writableEnded) res.status(result.status || 400).json({ error: result.error });
       return;
     }
+    requireAccess(pane, req.caller, 'view');
     if (!res.writableEnded) res.json(result);
   }));
   app.post('/api/panes/panes/:id/resize', auth, route(async (req, res) => {
-    const pane = panes.get(req.params.id);
-    if (!pane) { res.status(400).json({ error: 'Pane required.' }); return; }
+    // A pane's size is how the owner's viewer lays it out; an agent does not
+    // rearrange what the person is looking at.
+    const pane = paneOr404(req.params.id);
+    requireOwner(pane, req.caller, 'resize');
     if (pane.kind === 'browser') {
       const size = await browserWorkspace.setViewport(pane.browserId, req.body.width, req.body.height);
       res.json(size);
@@ -1008,8 +1320,7 @@ function installWorkspacePanes(app, browserWorkspace, options = {}) {
     res.json({ cols: pane.cols, rows: pane.rows });
   }));
   app.get('/api/panes/panes/:id/text', auth, route(async (req, res) => {
-    const pane = panes.get(req.params.id);
-    if (!pane || pane.kind !== 'terminal') { res.status(400).json({ error: 'Terminal pane required.' }); return; }
+    const pane = terminalPane(req.params.id, req.caller, 'view');
     const mode = req.query.mode === 'raw' ? 'raw' : 'clean';
     const since = req.query.since === undefined ? pane.bufferStart : Number(req.query.since);
     if (mode === 'raw') {
@@ -1035,29 +1346,29 @@ function installWorkspacePanes(app, browserWorkspace, options = {}) {
   }));
 
   app.post('/api/panes/panes/:id/jobs', auth, route(async (req, res) => {
-    const pane = panes.get(req.params.id);
-    if (!pane || pane.kind !== 'terminal') { res.status(400).json({ error: 'Terminal pane required.' }); return; }
+    const pane = terminalPane(req.params.id, req.caller, 'control');
     const command = String(req.body.command || '').replace(/\r?\n$/, '');
     if (!command.trim()) { res.status(400).json({ error: 'command must not be empty.' }); return; }
     if (command.length > 10000) { res.status(400).json({ error: 'command is too long.' }); return; }
     const job = startJob(pane, command);
     const wait = req.body.wait !== false;
     if (wait) await waitForJob(job, req.body.timeoutMs);
+    // The wait can last two minutes. The command was started with the grant
+    // the agent had; its output leaves only if the agent may still read.
+    requireAccess(pane, req.caller, 'view');
     scheduleSave();
     res.status(202).json(serializeJob(job));
   }));
 
   app.get('/api/panes/panes/:id/jobs/:jobId', auth, route(async (req, res) => {
-    const pane = panes.get(req.params.id);
-    if (!pane || pane.kind !== 'terminal') { res.status(400).json({ error: 'Terminal pane required.' }); return; }
+    const pane = terminalPane(req.params.id, req.caller, 'view');
     const job = pane.jobs.find((candidate) => candidate.id === req.params.jobId);
     if (!job) { res.status(404).json({ error: 'Job not found.' }); return; }
     res.json(serializeJob(job));
   }));
 
   app.delete('/api/panes/panes/:id/jobs/:jobId', auth, route(async (req, res) => {
-    const pane = panes.get(req.params.id);
-    if (!pane || pane.kind !== 'terminal') { res.status(400).json({ error: 'Terminal pane required.' }); return; }
+    const pane = terminalPane(req.params.id, req.caller, 'control');
     const job = pane.jobs.find((candidate) => candidate.id === req.params.jobId);
     if (!job) { res.status(404).json({ error: 'Job not found.' }); return; }
     const cancelled = cancelJob(job);
@@ -1065,11 +1376,12 @@ function installWorkspacePanes(app, browserWorkspace, options = {}) {
   }));
 
   app.post('/api/panes/panes/:id/command', auth, route(async (req, res) => {
-    const pane = panes.get(req.params.id);
-    if (!pane || pane.kind !== 'terminal' || !pane.pty) { res.status(400).json({ error: 'Terminal pane required.' }); return; }
+    const pane = terminalPane(req.params.id, req.caller, 'control');
+    if (!pane.pty) { res.status(400).json({ error: 'Terminal pane required.' }); return; }
     const command = String(req.body.command || '').replace(/\r?\n$/, '');
     pane.pty.write(command + '\n');
     await new Promise((resolve) => setTimeout(resolve, Number(req.body.waitMs) || 300));
+    requireAccess(pane, req.caller, 'view');
     // This proves the line was written and shows recent output. It does not
     // prove the command finished; use POST /jobs for that.
     res.json({

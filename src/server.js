@@ -40,6 +40,8 @@ const { createRequestBoundary } = require('./request-boundary');
 const { installStaticDependencies } = require('./static-deps');
 const isTrustedRequest = createRequestBoundary(PORT, process.env.TERMINALONE_TRUSTED_ORIGINS || '');
 const MAX_CONCURRENT_SESSIONS = 10;
+// Reported by the health check, so a running copy can say which version it is.
+const APP_VERSION = require('../package.json').version;
 
 // Input typed in the moment between the socket opening and the shell existing
 // used to be discarded without a word, which read as "my typing does not work"
@@ -1011,7 +1013,7 @@ app.get('/health', (req, res) => {
   // cannot start instead of failing later with a stack trace.
   let browser = { engine: 'unknown' };
   try { browser = browserWorkspace.engineStatus(); } catch (_) { /* reported as unknown */ }
-  res.json({ status: 'ok', sessions: activeSessions.size, browser });
+  res.json({ status: 'ok', version: APP_VERSION, sessions: activeSessions.size, browser });
 });
 app.get('/api/voice/settings', (req, res) => {
   res.json(voiceSettingsPayload());

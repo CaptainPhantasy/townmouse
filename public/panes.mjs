@@ -3,6 +3,7 @@ import { FitAddon } from '/node_modules/@xterm/addon-fit/lib/addon-fit.mjs';
 import { WebLinksAddon } from '/node_modules/@xterm/addon-web-links/lib/addon-web-links.mjs';
 import { chunkInput } from '/input-chunks.mjs';
 import { decodeClipboardText } from '/clipboard-text.mjs';
+import { currentVersion, loadAppVersion } from '/features/app-version.mjs';
 
 const API_ROOT = '/api/panes';
 const STATE_POLL_MS = 1200;
@@ -817,9 +818,15 @@ function applyState(next, { force = false } = {}) {
   discardStaleOverlays();
   prunePaneMemory();
   if (els.tabsDialog.open) renderTabsDialog();
-  if (tab) document.title = `${tab.title} — Panes`;
-  else document.title = 'Panes — Townmouse';
+  updateDocumentTitle(tab);
   if (previousTabId && tab && previousTabId !== tab.id) logStatus(`Switched to ${tab.title}.`);
+}
+
+function updateDocumentTitle(tab) {
+  // The version rides in the title, so the window itself says what is running.
+  const version = currentVersion();
+  if (tab) document.title = `${tab.title} — Panes${version ? ` · Townmouse ${version}` : ''}`;
+  else document.title = `Panes — Townmouse${version ? ` ${version}` : ''}`;
 }
 
 function updateChrome() {
@@ -1721,6 +1728,11 @@ function createBrowserPane(pane) {
     }
   });
   record.image.addEventListener('keydown', (event) => {
+    if (isZoomKey(event)) {
+      // Left alone, these keys zoom the whole workspace, not the page in the pane.
+      event.preventDefault();
+      return;
+    }
     if (event.metaKey || event.ctrlKey || event.altKey) return;
     if (event.key.length === 1) {
       event.preventDefault();
@@ -1960,7 +1972,17 @@ function queueBrowserScroll(record, deltaY, deltaX = 0) {
 
 function onBrowserWheel(record, event) {
   event.preventDefault();
+  // A trackpad pinch reaches the page as a wheel event with Control held. It is
+  // not a scroll, and it must not move the page inside.
+  if (event.ctrlKey) return;
   queueBrowserScroll(record, event.deltaY, event.deltaX);
+}
+
+// Cmd or Ctrl with these keys is the browser's own zoom.
+const ZOOM_KEYS = new Set(['+', '=', '-', '_', '0']);
+
+function isZoomKey(event) {
+  return (event.metaKey || event.ctrlKey) && ZOOM_KEYS.has(event.key);
 }
 
 async function browserAction(record, action, extra = {}) {
@@ -2038,10 +2060,13 @@ async function addPane(kind) {
     const pane = await api(`/tabs/${tabId}/panes`, { method: 'POST', body });
     await refresh();
     if (pane && pane.id) {
-      window.setTimeout(() => {
-        if (kind === 'browser') focusPaneById(pane.id, 'address');
-        else focusPaneById(pane.id, 'terminal');
-      }, 80);
+      // The new pane takes over. A browser pane shows its address box only while
+      // it is active, so it is made active first: left in the background the box
+      // could not take the focus, and what was typed went to the terminal.
+      void (async () => {
+        await setActivePane(pane.id);
+        focusPaneById(pane.id, kind === 'browser' ? 'address' : 'terminal');
+      })();
     }
     logStatus(kind === 'browser' ? 'Browser pane added.' : 'Terminal pane added.');
   } catch (error) {
@@ -2618,8 +2643,23 @@ window.addEventListener('resize', () => {
   });
 });
 
+// The workspace is an application, not a document: a pinch must not zoom it.
+// Chrome reports a trackpad pinch as a wheel event with Control held, Safari as
+// a gesture event. A browser pane's picture already cancels the wheel itself;
+// this covers every other part of the surface, and keeps a terminal from
+// treating a pinch as a scroll.
+for (const type of ['wheel', 'gesturestart', 'gesturechange']) {
+  document.addEventListener(type, (event) => {
+    if (type !== 'wheel' || event.ctrlKey) {
+      event.preventDefault();
+      event.stopPropagation();
+    }
+  }, { capture: true, passive: false });
+}
+
 buildPaneKeybar();
 bindEvents();
+void loadAppVersion().then((version) => { if (version) updateDocumentTitle(activeTab()); });
 void bootstrap();
 
 

@@ -24,6 +24,11 @@
 
 *, *::before, *::after { box-sizing: border-box; }
 
+/* The workspace is an application, not a document: a finger may scroll it but
+   must not zoom it, wherever the touch starts. An element with a stricter rule,
+   such as a browser pane's picture, keeps its own. */
+*, *::before, *::after { touch-action: pan-x pan-y; }
+
 html, body { height: 100%; }
 
 body {
@@ -771,6 +776,16 @@ button { cursor: pointer; }
   letter-spacing: 0.01em;
 }
 
+/* Which version is running, at the foot of the menu. */
+.sheet-version {
+  margin: auto 0 0;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
 .menu-list {
   display: flex;
   flex-direction: column;
@@ -884,9 +899,12 @@ button { cursor: pointer; }
   .pane-grid[data-count="1"] .pane { min-height: 0; }
 }
 
-/* Inactive browser panes show the page, not the editing rows. */
-.pane-browser:not(.is-active) .browser-toolbar,
-.pane-browser:not(.is-active) .browser-type-row { display: none; }
+/* A browser pane keeps one size whether it is active or not. In the background
+   its toolbar and typing row keep their place, with only their contents hidden.
+   Taking the rows away squeezed the picture and made the page inside lay itself
+   out again on every click. */
+.pane-browser:not(.is-active) .browser-toolbar > *,
+.pane-browser:not(.is-active) .browser-type-row > * { visibility: hidden; }
 
 /* Drop target feedback for native file attachment. */
 .pane.drop-target {

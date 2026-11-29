@@ -281,6 +281,8 @@
   }
   .settings-row select:focus { outline: none; border-color: var(--ui-accent); }
   .settings-actions { display: flex; justify-content: flex-end; margin-top: 4px; }
+  .settings-footer { justify-content: space-between; align-items: center; }
+  .settings-version { color: var(--ui-muted); font-size: 12px; }
   .settings-section { margin: 0 0 14px; padding-top: 12px; border-top: 1px solid var(--ui-border); }
   .settings-section h3 { font-size: 11px; margin: 0 0 12px; color: var(--ui-muted); text-transform: uppercase; letter-spacing: 0.5px; }
   .settings-section .settings-row input { cursor: text; }
@@ -487,7 +489,8 @@
      <button id="voiceSave" type="button">Save voice settings</button>
     </div>
    </div>
-   <div class="settings-actions">
+   <div class="settings-actions settings-footer">
+    <span class="settings-version" data-app-version-label>Townmouse</span>
     <button id="settingsClose" type="button">Done</button>
    </div>
   </div>
@@ -1666,7 +1669,7 @@
     'haptic-keys', 'keepalive', 'multi-window-sync', 'phone-landscape-focus',
     'session-lock', 'settings-sync', 'shortcut-help', 'smart-completions',
     'smart-suggest', 'split-view', 'stylus-support', 'swipe-history',
-    'swipe-sessions', 'tab-reorder', 'two-finger-menu', 'window-title'
+    'swipe-sessions', 'tab-reorder', 'two-finger-menu', 'app-version', 'window-title'
   ];
   (async () => {
     const loaded = [];

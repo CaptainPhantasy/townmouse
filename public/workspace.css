@@ -1094,6 +1094,15 @@ body.split-dragging { user-select: none; }
   justify-content: flex-end;
   gap: 8px;
 }
+/* Which version is running, at the foot of Settings. */
+.workspace #settingsModal .settings-footer {
+  justify-content: space-between;
+  align-items: center;
+}
+.workspace #settingsModal .settings-version {
+  color: var(--ws-muted);
+  font-size: 12px;
+}
 /* The dock scrolls; keep the way out visible at the top on touch screens. */
 .workspace #settingsModal .settings-panel { padding-top: 0; }
 .workspace #settingsModal .settings-dock-bar {

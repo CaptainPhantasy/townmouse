@@ -664,8 +664,8 @@ function openReaderView() {
 function closeReaderView() {
   if (!els.readerView) return;
   els.readerView.hidden = true;
-  const record = activeTerminalRecord();
-  if (record && record.term) record.term.focus();
+  // The reader had the keyboard; it goes back to the active pane.
+  settleKeyboard(document.activeElement, activeTab());
 }
 
 function syncPaneMods() {
@@ -834,9 +834,6 @@ function applyState(next, { force = false } = {}) {
   if (force || signature !== lastSignature) {
     lastSignature = signature;
     rebuild(tab);
-    if (!navigator.maxTouchPoints && tab) {
-      requestAnimationFrame(() => focusPaneById(effectiveActivePaneId(tab), 'terminal'));
-    }
   } else {
     updatePaneChrome(tab);
   }
@@ -1060,9 +1057,12 @@ function applyPaneLayout(tab) {
 }
 
 function rebuild(tab) {
+  // A rebuild can move nodes (a pane is added ahead of others, a tab is left),
+  // and moving the node someone is typing in takes the keyboard away. Where the
+  // keyboard was is kept, and given back below.
+  const keyboard = document.activeElement;
   const nextTabId = tab ? tab.id : null;
   const panes = tab ? tab.panes : [];
-  const nextIds = new Set(panes.map((pane) => pane.id));
 
   if (nextTabId !== currentTabId) {
     // A tab switch is the one time terminals are discarded outright; their
@@ -1091,21 +1091,140 @@ function rebuild(tab) {
     els.grid.hidden = true;
     els.emptyState.hidden = false;
     updateEmptyState(tab);
+    settleKeyboard(keyboard, tab);
     return;
   }
   els.grid.hidden = false;
   els.emptyState.hidden = true;
-  for (const pane of panes) {
+  panes.forEach((pane, index) => {
     const existing = records.get(pane.id);
     const node = existing
       ? existing.root
       : (pane.kind === 'browser' ? createBrowserPane(pane) : createTerminalPane(pane));
-    // Appending an existing node only reorders it; its xterm DOM lives on.
-    els.grid.append(node);
-  }
+    // A pane that is already in its place is left where it is: its xterm DOM
+    // lives on, and so does whatever has the keyboard inside it. A new pane, or
+    // one that changed position, is put at its place.
+    if (els.grid.children[index] !== node) els.grid.insertBefore(node, els.grid.children[index] || null);
+  });
   updatePaneChrome(tab);
   applyPaneLayout(tab);
   syncMaximizeButtons();
+  settleKeyboard(keyboard, tab);
+}
+
+// ─── The keyboard ──────────────────────────────────────────────────────────
+// The rules, in one place.
+//
+// 1. The keyboard goes where the person puts it, or where one of their actions
+//    says: "Add browser pane" to the new pane's address box, the Keyboard button
+//    to the active pane, Alt+Arrow to the next pane. Until such an action has
+//    placed it, nothing else moves it.
+// 2. A rebuild of the panes never moves it. If what had it is still in the
+//    document, it gets it back; if it has nowhere to live (its pane closed, its
+//    tab was left), the active pane's typing target takes it.
+// 3. A sheet, the reader or a page prompt has the keyboard while it is open:
+//    nothing takes it from them, and a sheet hands it back to the pane the
+//    person was in when they close it.
+// 4. Nothing moves the keyboard on a touch screen on its own: focusing a box
+//    there raises the soft keyboard.
+//
+// Before this, the rebuild focused the active pane from a later frame, so it
+// could take the keyboard from the address box a person had just been given,
+// and from an open sheet.
+
+// The last place inside the panes that had the keyboard.
+let lastPaneFocus = null;
+// The one terminal that is to take the keyboard once it is mounted; a newer
+// request replaces an older one, and only if the keyboard has not moved since.
+let keyboardWaitsFor = null;
+// An action has said where the keyboard goes next and is getting there (adding
+// a pane takes the server a moment). Until it has, nothing else moves it, so
+// nothing typed in the meantime can run in a terminal. The value says which
+// kind of pane is coming.
+let keyboardSpokenFor = '';
+// Keys typed while a browser pane is being added, kept for its address box: a
+// fast typist must not lose the start of the address.
+let keysForNewPane = '';
+// A person is closing a sheet on purpose (Escape, or a pointer on its close
+// control). A sheet can also be closed by a stray Space or Enter, which presses
+// the control that has the keyboard; then the keyboard stays where the browser
+// puts it and the rest of what is typed reaches no terminal.
+let keyboardReturns = false;
+
+function overlayOpen() {
+  return [els.tabsDialog, els.menuDialog, els.shortcutsDialog, els.closeConfirm].some((dialog) => dialog && dialog.open)
+    || !els.readerView.hidden
+    || !els.pageDialog.hidden
+    || !els.browserControl.hidden
+    || !els.contextMenu.hidden
+    || !els.browserContextMenu.hidden;
+}
+
+// Where the keyboard may stay when the panes are rebuilt.
+function keepsKeyboard(element) {
+  return Boolean(element && element.closest('.pane, dialog, .reader-view, .page-dialog, .context-menu'));
+}
+
+function settleKeyboard(previously, tab) {
+  if (navigator.maxTouchPoints || overlayOpen() || keyboardSpokenFor) return;
+  if (previously && previously.isConnected && keepsKeyboard(previously)) {
+    if (document.activeElement === previously) return;
+    previously.focus({ preventScroll: true });
+    if (document.activeElement === previously) return;
+  }
+  const record = records.get(effectiveActivePaneId(tab));
+  if (record) {
+    focusPaneById(record.id, record.kind === 'browser' ? 'type' : 'terminal');
+  } else if (!els.emptyState.hidden) {
+    // The tab is empty: the way on is the first thing the empty state offers.
+    els.emptyAddTerminal.focus({ preventScroll: true });
+  }
+}
+
+// A sheet that a person closed had the keyboard; give it back to where the
+// person was in the panes.
+function returnKeyboardToPanes() {
+  if (!keyboardReturns) return;
+  keyboardReturns = false;
+  if (navigator.maxTouchPoints || overlayOpen() || keyboardSpokenFor) return;
+  const focused = document.activeElement;
+  if (focused && focused !== document.body && focused.closest('.pane')) return;
+  if (lastPaneFocus && lastPaneFocus.isConnected) lastPaneFocus.focus({ preventScroll: true });
+}
+
+document.addEventListener('focusin', (event) => {
+  const element = event.target;
+  if (element instanceof Element && element.closest('.pane')) lastPaneFocus = element;
+}, true);
+
+function takesText(element) {
+  return element instanceof HTMLElement
+    && (element.isContentEditable || element.tagName === 'INPUT' || element.tagName === 'TEXTAREA');
+}
+
+// Typed in the moment between choosing "Add browser pane" and its box having
+// the keyboard: kept for the box. Keys typed into anything that can take text
+// are not ours to keep, and a composed key cannot be kept.
+document.addEventListener('keydown', (event) => {
+  if (keyboardSpokenFor !== 'browser' || event.defaultPrevented) return;
+  if (event.metaKey || event.ctrlKey || event.altKey || event.isComposing) return;
+  if (takesText(event.target)) return;
+  if (event.key.length === 1) keysForNewPane += event.key;
+  else if (event.key === 'Backspace') keysForNewPane = keysForNewPane.slice(0, -1);
+  else if (event.key === 'Enter') keysForNewPane += '\n';
+  else return;
+  event.preventDefault();
+}, { capture: true });
+
+// The new browser pane's address box has the keyboard: it gets what was typed
+// while it was being made, and Enter sends it if Enter was typed too.
+function giveNewPaneItsKeys(record) {
+  const typed = keysForNewPane;
+  keysForNewPane = '';
+  if (!typed || !record || record.disposed || record.kind !== 'browser') return;
+  record.addressInput.value = typed.replace(/\n$/, '');
+  record.addressInput.dispatchEvent(new Event('input', { bubbles: true }));
+  if (typed.endsWith('\n')) record.addressForm.requestSubmit();
 }
 
 // Maximize/restore is available both from Alt+M and from a visible control in
@@ -1365,8 +1484,8 @@ function updatePaneChrome(tab) {
         : `Program: ${status}. The agent has not reported a status.`) + commandText;
     } else {
       if (record.kindEl.textContent !== 'Browser') record.kindEl.textContent = 'Browser';
-      if (pane.url && !record.addressDirty && document.activeElement !== record.addressInput && record.addressInput.value !== pane.url) {
-        record.addressInput.value = pane.url;
+      if (pane.url && !record.addressDirty && document.activeElement !== record.addressInput && record.addressInput.value !== addressBoxText(pane.url)) {
+        record.addressInput.value = addressBoxText(pane.url);
       }
       record.currentUrl = pane.url || record.currentUrl;
     }
@@ -1530,6 +1649,13 @@ function createTerminalPane(pane) {
     streamController: null,
     offset: cursors.get(pane.id) || 0,
     lastResize: '',
+    // The widest the shell has been; what it printed was laid out for it.
+    maxCols: Number(pane.maxCols) || 0,
+    // Set while the terminal shows the shell's own width (see "A terminal that
+    // opened at the shell's width").
+    opensWide: false,
+    parsedOffset: cursors.get(pane.id) || 0,
+    fitAfterOffset: null,
     exited: false,
     pendingStart: pane.status === 'starting',
     starting: false,
@@ -1592,6 +1718,15 @@ function mountTerminal(record) {
   }
   record.term = term;
   record.fit = fit;
+  // A shell the server started on its own begins at 100 columns, and a phone
+  // shows about 60: what such a shell has printed was laid out for a width
+  // wider than the pane. A line as wide as the shell wraps in a narrower grid,
+  // and what follows it lands a row off. That is the mark zsh prints in front
+  // of a prompt, left behind as a block at the top of the pane. So the terminal
+  // opens at the shell's width and is fitted to the pane only once the shell
+  // has been given the pane's size and all that was printed before is in (see
+  // "A terminal that opened at the shell's width"). onResize reports sizes to
+  // the shell; the wide size is never one of them.
   // Terminal copy: Cmd/Ctrl+C with a selection copies; with no selection it
   // still reaches the PTY as SIGINT, matching terminal expectations.
   term.attachCustomKeyEventHandler((event) => {
@@ -1609,11 +1744,22 @@ function mountTerminal(record) {
     if (!record.disposed && data) sendTerminalInput(record, data);
   });
   term.onResize(({ cols, rows }) => {
-    if (!record.disposed) sendTerminalResize(record, cols, rows);
+    if (!record.disposed && !record.opensWide) sendTerminalResize(record, cols, rows);
   });
+  handKeyboardToTerminal(record);
   const history = histories.get(record.id);
   requestAnimationFrame(() => {
     if (record.disposed || !record.term) return;
+    // The pane's room, with the font size set (applyFontSize below has run).
+    const room = record.fit.proposeDimensions();
+    record.opensWide = !record.pendingStart && Boolean(room) && record.maxCols > room.cols;
+    if (record.opensWide) {
+      term.resize(record.maxCols, room.rows);
+      if (history) writeTerminalOutput(record, history, record.offset);
+      void startTerminalStream(record);
+      fitToPaneWhenCaughtUp(record, room);
+      return;
+    }
     // Fit before replaying or spawning: the first prompt and the local history
     // must be laid out at the pane's real width, not xterm's default grid.
     safeFit(record);
@@ -1669,8 +1815,67 @@ async function startPendingTerminal(record) {
   }
 }
 
+// ─── The keyboard and a terminal that is still being mounted ───────────────
+
+// A terminal that was asked for the keyboard before it was mounted takes it
+// now, unless the keyboard has moved elsewhere since or a sheet has it.
+function handKeyboardToTerminal(record) {
+  const waiting = keyboardWaitsFor;
+  if (!waiting || waiting.paneId !== record.id || !record.term) return;
+  keyboardWaitsFor = null;
+  if (!overlayOpen() && document.activeElement === waiting.was) record.term.focus();
+}
+
+// ─── A terminal that opened at the shell's width ───────────────────────────
+// The pane's size is sent at once. The server answers with the point in the
+// output from which on the shell writes for that size. Until everything up to
+// that point has not only arrived but been parsed, the terminal stays at the
+// shell's width; then it is fitted to the pane, and the terminal reflows, as it
+// does when a window narrows.
+
+function fitToPaneWhenCaughtUp(record, room) {
+  // The fit will report this same size; it need not be sent twice.
+  record.lastResize = `${room.cols}x${room.rows}`;
+  api(`/panes/${record.id}/resize`, { method: 'POST', body: { cols: room.cols, rows: room.rows } })
+    .then((size) => {
+      if (record.disposed) return;
+      record.fitAfterOffset = Number.isFinite(Number(size && size.offset)) ? Number(size.offset) : record.parsedOffset;
+      fitWhenCaughtUp(record);
+    })
+    .catch(() => {
+      // The shell was not told. The pane must not stay wider than its room: fit
+      // now, and the fit sends the size again.
+      record.lastResize = '';
+      if (record.disposed) return;
+      record.fitAfterOffset = record.parsedOffset;
+      fitWhenCaughtUp(record);
+    });
+}
+
+// Output for a terminal that opened wide is parsed at that width. Each piece
+// says when it is parsed, and the piece that reaches the point the server named
+// fits the terminal to the pane.
+function writeTerminalOutput(record, data, offset) {
+  offset = Number.isFinite(offset) ? offset : record.parsedOffset;
+  if (!record.opensWide) {
+    record.term.write(data);
+    return;
+  }
+  record.term.write(data, () => {
+    record.parsedOffset = offset;
+    fitWhenCaughtUp(record);
+  });
+}
+
+function fitWhenCaughtUp(record) {
+  if (record.disposed || !record.term || !record.opensWide) return;
+  if (record.fitAfterOffset === null || record.parsedOffset < record.fitAfterOffset) return;
+  record.opensWide = false;
+  safeFit(record);
+}
+
 function safeFit(record) {
-  if (record.disposed || !record.fit || !record.term) return;
+  if (record.disposed || !record.fit || !record.term || record.opensWide) return;
   const rect = record.host.getBoundingClientRect();
   if (rect.width < 24 || rect.height < 24) return;
   try { record.fit.fit(); } catch (_) { /* layout not ready yet */ }
@@ -1754,7 +1959,7 @@ async function startTerminalStream(record) {
         try { payload = JSON.parse(line.slice(6)); } catch (_) { continue; }
         if (!record.term || record.disposed) continue;
         if (payload.data) {
-          record.term.write(payload.data);
+          writeTerminalOutput(record, payload.data, Number(payload.offset));
           rememberOutput(record.id, payload.data);
         }
         if (Number.isFinite(Number(payload.offset))) {
@@ -1779,7 +1984,7 @@ function startTerminalRead(record) {
       const payload = await api(`/panes/${record.id}/read?since=${record.offset || 0}`);
       if (record.disposed || !record.term) return;
       if (payload && payload.data) {
-        record.term.write(payload.data);
+        writeTerminalOutput(record, payload.data, Number(payload.offset));
         rememberOutput(record.id, payload.data);
       }
       const nextOffset = Number(payload && payload.offset);
@@ -1813,6 +2018,13 @@ function markTerminalExited(record) {
 function rememberOutput(paneId, data) {
   const value = (histories.get(paneId) || '') + data;
   histories.set(paneId, value.length > MAX_HISTORY ? value.slice(-MAX_HISTORY) : value);
+}
+
+// What the address box shows for a page. A pane that shows no page yet shows
+// an empty box, never "about:blank": text typed into that made an address that
+// could not open ("abouexample.comt:blank", "Invalid URL").
+function addressBoxText(url) {
+  return url && url !== 'about:blank' ? url : '';
 }
 
 function createBrowserPane(pane) {
@@ -1891,7 +2103,7 @@ function createBrowserPane(pane) {
   record.closeButton.setAttribute('aria-label', `Close browser pane ${pane.title || 'Browser'}`);
   record.maximizeButton = root.querySelector('.pane-maximize');
   record.maximizeButton.addEventListener('click', () => { togglePaneMaximized(pane.id); });
-  record.addressInput.value = pane.url && pane.url !== 'about:blank' ? pane.url : '';
+  record.addressInput.value = addressBoxText(pane.url);
   record.backButton.disabled = true;
   record.forwardButton.disabled = true;
 
@@ -1911,7 +2123,7 @@ function createBrowserPane(pane) {
     window.setTimeout(() => {
       if (record.disposed || !record.addressDirty || document.activeElement === record.addressInput) return;
       record.addressDirty = false;
-      record.addressInput.value = record.currentUrl || '';
+      record.addressInput.value = addressBoxText(record.currentUrl);
     }, 250);
   });
   record.typeForm.addEventListener('submit', (event) => {
@@ -1934,11 +2146,8 @@ function createBrowserPane(pane) {
     }
   });
   record.image.addEventListener('keydown', (event) => {
-    if (isZoomKey(event)) {
-      // Left alone, these keys zoom the whole workspace, not the page in the pane.
-      event.preventDefault();
-      return;
-    }
+    // A key with Cmd, Ctrl or Alt is not typed into the page. The browser's zoom
+    // chords are cancelled for the whole surface, wherever the keyboard is.
     if (event.metaKey || event.ctrlKey || event.altKey) return;
     if (event.key.length === 1) {
       event.preventDefault();
@@ -2098,8 +2307,8 @@ function applySnapshot(record, snapshot, fresh = Boolean(snapshot && snapshot.im
   if (Number.isFinite(height) && height > 0) record.height = height;
   if (snapshot.url) {
     record.currentUrl = snapshot.url;
-    if (!record.addressDirty && document.activeElement !== record.addressInput && record.addressInput.value !== snapshot.url) {
-      record.addressInput.value = snapshot.url;
+    if (!record.addressDirty && document.activeElement !== record.addressInput && record.addressInput.value !== addressBoxText(snapshot.url)) {
+      record.addressInput.value = addressBoxText(snapshot.url);
     }
   }
   if (snapshot.title) {
@@ -2176,15 +2385,16 @@ function queueBrowserScroll(record, deltaY, deltaX = 0) {
 }
 
 function onBrowserWheel(record, event) {
+  // A wheel over the picture is for the page inside, never for the workspace:
+  // the picture does not scroll itself, and neither does the surface behind it.
+  // A pinch never comes this far; the document-wide guard stops it first.
   event.preventDefault();
-  // A trackpad pinch reaches the page as a wheel event with Control held. It is
-  // not a scroll, and it must not move the page inside.
-  if (event.ctrlKey) return;
   queueBrowserScroll(record, event.deltaY, event.deltaX);
 }
 
-// Cmd or Ctrl with these keys is the browser's own zoom.
-const ZOOM_KEYS = new Set(['+', '=', '-', '_', '0']);
+// Cmd or Ctrl with these keys is the browser's own zoom: the equals and plus
+// keys, the minus and underscore keys, zero, and the keypad's plus and minus.
+const ZOOM_KEYS = new Set(['+', '=', '-', '_', '0', 'Add', 'Subtract']);
 
 function isZoomKey(event) {
   return (event.metaKey || event.ctrlKey) && ZOOM_KEYS.has(event.key);
@@ -2201,7 +2411,7 @@ async function browserAction(record, action, extra = {}) {
     if (updated) {
       if (updated.url) {
         record.currentUrl = updated.url;
-        if (!record.addressDirty && document.activeElement !== record.addressInput) record.addressInput.value = updated.url;
+        if (!record.addressDirty && document.activeElement !== record.addressInput) record.addressInput.value = addressBoxText(updated.url);
       }
       if (updated.title) {
         record.titleEl.textContent = updated.title;
@@ -2254,6 +2464,11 @@ function submitBrowserType(record) {
 }
 
 async function addPane(kind) {
+  // The new pane's box is where the keyboard goes. Until it is there, the
+  // keyboard stays out of every pane: what is typed meanwhile goes nowhere near
+  // a shell, and for a browser pane it is kept for the address box.
+  keyboardSpokenFor = kind;
+  keysForNewPane = '';
   closeSheets();
   try {
     let tabId = currentState && currentState.activeTabId;
@@ -2265,18 +2480,23 @@ async function addPane(kind) {
     const pane = await api(`/tabs/${tabId}/panes`, { method: 'POST', body });
     await refresh();
     if (pane && pane.id) {
-      // The new pane takes over. A browser pane shows its address box only while
-      // it is active, so it is made active first: left in the background the box
-      // could not take the focus, and what was typed went to the terminal.
-      void (async () => {
-        await setActivePane(pane.id);
-        focusPaneById(pane.id, kind === 'browser' ? 'address' : 'terminal');
-      })();
+      // The new pane takes over, and the keyboard goes to it at once: to the
+      // address box of a browser pane, so an address can be typed straight away.
+      // The box takes the keyboard only while its pane is active, and the pane is
+      // made active before the server is told. So no reply and no frame comes
+      // between the two steps: the keyboard cannot be taken from the box.
+      const activated = setActivePane(pane.id);
+      focusPaneById(pane.id, kind === 'browser' ? 'address' : 'terminal');
+      giveNewPaneItsKeys(records.get(pane.id));
+      await activated;
     }
     logStatus(kind === 'browser' ? 'Browser pane added.' : 'Terminal pane added.');
   } catch (error) {
     showNotice(error.message || 'Could not add the pane.', 'error');
     await refresh();
+  } finally {
+    keyboardSpokenFor = '';
+    keysForNewPane = '';
   }
 }
 
@@ -2472,9 +2692,9 @@ function focusPaneById(paneId, mode = 'type') {
       record.term.focus();
       return true;
     }
-    requestAnimationFrame(() => {
-      if (!record.disposed && record.term) record.term.focus();
-    });
+    // The terminal is being mounted and takes the keyboard when it is there
+    // (see handKeyboardToTerminal). The newest request is the one that counts.
+    keyboardWaitsFor = { paneId, was: document.activeElement };
     return true;
   }
   if (record.kind === 'browser') {
@@ -2495,7 +2715,8 @@ function focusActive() {
   const paneId = effectiveActivePaneId(tab);
   const record = records.get(paneId);
   if (!record) {
-    requestAnimationFrame(() => { focusPaneById(paneId); });
+    // The pane is still being built; ask again once it is there.
+    requestAnimationFrame(() => { if (!overlayOpen()) focusPaneById(paneId); });
     return;
   }
   void setActivePane(paneId);
@@ -2694,14 +2915,23 @@ function bindEvents() {
   });
 
   document.querySelectorAll('[data-close]').forEach((button) => {
-    button.addEventListener('click', () => {
+    button.addEventListener('click', (event) => {
       const dialog = button.closest('dialog');
-      if (dialog) dialog.close();
+      if (!dialog) return;
+      // A pointer closed the sheet; Enter or Space on this control did not.
+      // (A click from a keyboard carries no pointer type and no click count.)
+      keyboardReturns = Boolean(event.pointerType) || event.detail > 0;
+      dialog.close();
     });
   });
 
   for (const dialog of [els.tabsDialog, els.menuDialog, els.shortcutsDialog, els.closeConfirm]) {
-    dialog?.addEventListener('close', syncPanelState);
+    dialog?.addEventListener('close', () => {
+      syncPanelState();
+      // The browser puts the keyboard back on the control that opened the sheet;
+      // a person who was typing in a pane goes on typing there.
+      returnKeyboardToPanes();
+    });
   }
   // closeSheets() can dismiss the confirmation programmatically (for example
   // when a page dialog arrives); clear the pending target on every close.
@@ -2724,12 +2954,15 @@ function bindEvents() {
     if (event.target instanceof Element && event.target.closest('.pane')) return;
     event.preventDefault();
     event.stopPropagation();
+    keyboardReturns = true;
     closeSheets();
   }, true);
 
   for (const dialog of [els.tabsDialog, els.menuDialog]) {
     dialog.addEventListener('click', (event) => {
-      if (event.target === dialog) dialog.close();
+      if (event.target !== dialog) return;
+      keyboardReturns = true;
+      dialog.close();
     });
   }
 
@@ -2896,11 +3129,13 @@ window.addEventListener('resize', () => {
   });
 });
 
-// The workspace is an application, not a document: a pinch must not zoom it.
-// Chrome reports a trackpad pinch as a wheel event with Control held, Safari as
-// a gesture event. A browser pane's picture already cancels the wheel itself;
-// this covers every other part of the surface, and keeps a terminal from
-// treating a pinch as a scroll.
+// The workspace is an application, not a document: a pinch must not zoom it,
+// wherever the pointer is. Chrome reports a trackpad pinch as a wheel event with
+// Control held, Safari as a gesture event. Listening here, first and for the
+// whole document, covers a terminal, a browser pane's picture, the sheets and
+// the bars alike: none of them is ever asked to tell a pinch from a scroll, and
+// a terminal never sees one as a scroll. A wheel without Control is a scroll
+// and is left to what is under the pointer.
 for (const type of ['wheel', 'gesturestart', 'gesturechange']) {
   document.addEventListener(type, (event) => {
     if (type !== 'wheel' || event.ctrlKey) {
@@ -2909,6 +3144,30 @@ for (const type of ['wheel', 'gesturestart', 'gesturechange']) {
     }
   }, { capture: true, passive: false });
 }
+
+// The keyboard must not zoom it either. Cmd or Ctrl with +, − or 0 is the
+// browser's own zoom; here it throws the whole layout off. It is cancelled
+// wherever the keyboard is: on a terminal, a picture, in an address box, in a
+// sheet. Before, only the picture itself was guarded, so the same keys zoomed
+// the workspace from the address box that "Add browser pane" had just focused.
+document.addEventListener('keydown', (event) => {
+  if (isZoomKey(event)) event.preventDefault();
+}, { capture: true });
+
+// Text is typed where the keyboard is, nowhere else. A tool can ask the browser
+// to insert text without key events; the browser then aims it at whatever it
+// edited last, which on this surface can be a terminal that handed the keyboard
+// to an open sheet. Such an event is cancelled unless its target can take text.
+// A keyboard never produces it on anything else, so typing is not touched. Text
+// aimed that way while a browser pane is being added is kept for its address
+// box, like keys typed in that moment.
+document.addEventListener('beforeinput', (event) => {
+  if (takesText(event.target)) return;
+  if (keyboardSpokenFor === 'browser' && event.inputType === 'insertText' && typeof event.data === 'string') {
+    keysForNewPane += event.data;
+  }
+  event.preventDefault();
+}, { capture: true });
 
 buildPaneKeybar();
 bindEvents();

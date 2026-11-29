@@ -1146,14 +1146,20 @@ body.split-dragging { user-select: none; }
   justify-content: flex-end;
   gap: 8px;
 }
-/* Which version is running, at the foot of Settings. */
-.workspace #settingsModal .settings-footer {
-  justify-content: space-between;
-  align-items: center;
+/* Which version is running: a quiet line under the Settings title, in the bar
+   that stays put while the dock scrolls. */
+.workspace #settingsModal .settings-heading {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
 }
 .workspace #settingsModal .settings-version {
+  margin: 0;
   color: var(--ws-muted);
   font-size: 12px;
+  line-height: 1.35;
+  font-variant-numeric: tabular-nums;
 }
 /* The dock scrolls; keep the way out visible at the top on touch screens. */
 .workspace #settingsModal .settings-panel { padding-top: 0; }

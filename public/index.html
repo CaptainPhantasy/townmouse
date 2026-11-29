@@ -281,8 +281,6 @@
   }
   .settings-row select:focus { outline: none; border-color: var(--ui-accent); }
   .settings-actions { display: flex; justify-content: flex-end; margin-top: 4px; }
-  .settings-footer { justify-content: space-between; align-items: center; }
-  .settings-version { color: var(--ui-muted); font-size: 12px; }
   .settings-section { margin: 0 0 14px; padding-top: 12px; border-top: 1px solid var(--ui-border); }
   .settings-section h3 { font-size: 11px; margin: 0 0 12px; color: var(--ui-muted); text-transform: uppercase; letter-spacing: 0.5px; }
   .settings-section .settings-row input { cursor: text; }
@@ -459,7 +457,10 @@
  <div id="settingsModal" role="dialog" aria-label="Settings">
   <div class="settings-panel">
    <div class="settings-dock-bar">
-    <h2>Settings</h2>
+    <div class="settings-heading">
+     <h2>Settings</h2>
+     <p class="settings-version" data-app-version-label>Townmouse</p>
+    </div>
     <button id="settingsCloseTop" type="button">Done</button>
    </div>
    <div class="settings-row">
@@ -499,8 +500,7 @@
      <button id="voiceSave" type="button">Save voice settings</button>
     </div>
    </div>
-   <div class="settings-actions settings-footer">
-    <span class="settings-version" data-app-version-label>Townmouse</span>
+   <div class="settings-actions">
     <button id="settingsClose" type="button">Done</button>
    </div>
   </div>

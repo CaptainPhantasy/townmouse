@@ -83,6 +83,20 @@ function installBrowserWorkspace(app) {
 
   const human = (req) => req.get('X-Workspace-Key') === humanKey;
 
+  // No password value ever leaves the server. The page reports what it holds
+  // about a control (its value and its type), and this is the one place that
+  // decides what may go on: a password field's value is dropped and the field
+  // is marked redacted, as the catalog already does inside the page. Every
+  // path a control description takes into a result passes through here, so a
+  // new action or route cannot forget. Typing into the field is untouched:
+  // only what comes back is masked.
+  function redactControl(control) {
+    if (!control || typeof control !== 'object') return control;
+    const type = String(control.type ?? control.kind ?? '').toLowerCase();
+    if (type !== 'password') return control;
+    return { ...control, value: null, redacted: true };
+  }
+
   const describe = (s) => ({
     id: s.id,
     kind: s.kind,
@@ -593,7 +607,7 @@ function installBrowserWorkspace(app) {
         const catalogued = await dom.catalog(s.page, { max: options.max, start: s.nextRef });
         s.nextRef = Math.max(s.nextRef, catalogued.nextRef);
         for (const element of catalogued.elements) rememberRef(s, element, observation.id);
-        payload.elements = catalogued.elements;
+        payload.elements = catalogued.elements.map(redactControl);
         payload.frameCount = catalogued.frameCount;
         payload.truncated = catalogued.elements.length >= Math.max(1, Math.min(500, Number(options.max) || 200));
       }
@@ -619,7 +633,7 @@ function installBrowserWorkspace(app) {
       return {
         ...describe(s),
         observation,
-        elements: catalogued.elements,
+        elements: catalogued.elements.map(redactControl),
         frameCount: catalogued.frameCount,
         truncated: catalogued.elements.length >= Math.max(1, Math.min(500, Number(options.max) || 200))
       };
@@ -903,10 +917,16 @@ function installBrowserWorkspace(app) {
               else node.value = String(value ?? '');
               node.dispatchEvent(new Event('input', { bubbles: true }));
               node.dispatchEvent(new Event('change', { bubbles: true }));
-              return { ok: true, value: String(node.value ?? '') };
+              return {
+                ok: true,
+                value: String(node.value ?? ''),
+                // The field's type travels with its value so the server can
+                // tell a password field before the value goes any further.
+                type: node.tagName === 'INPUT' ? String(node.type || '').toLowerCase() : ''
+              };
             }, data.value);
             if (!applied.ok) { actionStatus = STATUS.wrongKind; message = 'That element does not hold a value.'; break; }
-            control = { value: applied.value };
+            control = { value: applied.value, type: applied.type };
           } else {
             const position = data.x !== undefined ? point(s, data) : null;
             if (!position) deny('select needs a ref or x/y coordinates.', 400);
@@ -951,8 +971,10 @@ function installBrowserWorkspace(app) {
       message: message || undefined,
       warning: warning || undefined,
       target: target || undefined,
-      control: control || null,
-      focused: focus || null,
+      // These two are every value a page reports about a control in an action
+      // (a click or typing reading the field back, and the focused element).
+      control: redactControl(control),
+      focused: redactControl(focus),
       observationId: s.lastObservationId || null
     });
     return payload;
@@ -982,6 +1004,18 @@ function installBrowserWorkspace(app) {
     if (!hasUrl && !hasText && !hasSelector && !hasValue && !hasTitle) {
       deny('Provide url, title, text, selector, or value with ref.', 400);
     }
+    if (hasValue) {
+      // A password field's value never leaves the page, so it cannot be a
+      // condition either: a match would confirm a guess of the value.
+      const probe = await dom.resolveRef(s.page, conditions.ref);
+      const type = probe
+        ? await probe.evaluate((node) => String((node && node.type) || '').toLowerCase()).catch(() => '')
+        : '';
+      if (probe) await probe.dispose().catch(() => {});
+      if (type === 'password') {
+        deny("A password field's value never leaves the page, so it cannot be waited on. Wait on a selector or on page text instead.", 400);
+      }
+    }
     const started = Date.now();
     const check = async () => {
       const url = (() => { try { return s.page.url(); } catch (_) { return ''; } })();
@@ -1007,7 +1041,10 @@ function installBrowserWorkspace(app) {
       if (hasValue) {
         const handle = await dom.resolveRef(s.page, conditions.ref);
         if (handle) {
-          const value = await handle.evaluate((node) => (node && 'value' in node ? String(node.value) : null)).catch(() => null);
+          // Re-checked on every pass: a field that became a password field
+          // after the wait started is never compared.
+          const value = await handle.evaluate((node) => (node && 'value' in node && String(node.type || '').toLowerCase() !== 'password' ? String(node.value) : null))
+            .catch(() => null);
           if (value === conditions.value) return { matched: true, reason: 'value' };
         }
       }

@@ -368,9 +368,11 @@ agent work in the pane workspace, use the injected environment and
   attachment path above.
 - The browser viewer is image-based: it is remote interaction, not a native DOM
   exposed to the viewer's assistive technology.
-- Password fields are never returned in an element catalog, including to
-  view-only grants. The agent can focus and type into them without reading the
-  value.
+- A password field's value never comes back from a page, on any route: not in an
+  element catalog, not in the result of a click or of typing, not in the report
+  of the focused field, and a password field cannot be waited on. An agent can
+  focus and type into one without reading it, and the page still receives what
+  was typed.
 
 ### Your data (Or: The files that stay yours)
 

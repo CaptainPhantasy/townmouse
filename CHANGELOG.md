@@ -2,12 +2,21 @@
 
 All notable changes to Townmouse and the TerminalOne engine it embeds.
 
-Townmouse is version 0.3.0 and is licensed AGPL-3.0-only. The 1.0.x entries below are the engine's inherited release history; the version numbers and dates stay exactly where history put them.
+Townmouse is version 0.4.0 and is licensed AGPL-3.0-only. The 1.0.x entries below are the engine's inherited release history; the version numbers and dates stay exactly where history put them.
 
-## [Unreleased]
+## [0.4.0] — 2026-11-29
+
+This release carries everything in 0.3.0, which was never published, and what is listed here.
 
 ### Fixed
 
+- **A browser pane keeps one size whether it is active or not.** Its editing rows used to be removed from an inactive pane, so the picture shrank on a click and the page inside was laid out again. The rows now keep their place, hidden, and clicking into a pane or away from it changes only which pane is active.
+- **A pinch or a zoom key no longer zooms the pane workspace**, wherever the fingers or the keyboard are: over the picture, the title bar, a terminal pane, the bottom bar or inside an open sheet. A plain scroll over the picture still scrolls the page inside, and the menu's Larger text and Smaller text still change the terminal's text size.
+- **A new browser pane is ready for its address.** After "Add browser pane" the pane is active and the address box has the focus, and keys typed in the half-second before the pane exists are kept for it. Before, the focus stayed in the terminal and a typed address ran there as a command.
+- **The keyboard stays where the person put it.** Typing with the Menu open no longer reaches the terminal, and a change made by an agent no longer throws away a half-typed address.
+- On a phone a browser pane keeps its height: at 393 wide the picture is 383×337 again (it had become 383×227).
+- A blank pane's address box no longer reads "about:blank", which turned a typed address into an invalid one.
+- The block that could appear before a prompt in a narrow terminal pane is gone. It was the mark zsh prints before a prompt, drawn at the shell's width in a pane a column narrower. Earlier output is now shown at the shell's width, and the pane fits to its own afterwards.
 - **The top row lists the shells that exist, one chip each.** Two parts of the page each kept a record of sessions in the browser's storage, under two different keys per session, so the row grew two chips per shell, showed only the last five, and kept chips for shells that had ended. A chip labelled with the short session code could not be resumed, and clicking it printed `[resume unavailable — starting fresh shell]` and started another shell. The row is now the server's list, sent to the page whenever it changes and rebuilt on every load. A chip is a named button that switches to its shell and never starts one.
 - **A shell is no longer killed five minutes after nobody is looking.** A shell with no viewer was cleaned up while its chip stayed. A shell now keeps running until it is closed, its shell exits, or the app stops.
 - **Shells can be closed.** Every shell has a close control on its chip and in the Sessions list, and Tools keeps Close terminal. Each asks first, names the shell and says what the window will show next; confirming ends the shell process. Until now nothing could end a shell short of stopping the app.
@@ -16,24 +25,33 @@ Townmouse is version 0.3.0 and is licensed AGPL-3.0-only. The 1.0.x entries belo
 - Reloading a page no longer pastes a saved copy of the last screen on top of the resumed shell.
 - Opening the Sessions list no longer wraps the + button onto a second line.
 - **A shell shows its recent output every time it is rejoined.** The output used to be handed to the first page that rejoined the shell and then dropped, so the second time (switching back from another shell, a reload, a window opened anew) only a prompt was left on screen, which reads as "my session is gone". Each shell now keeps its most recent output (up to 512K characters, whole lines) and every rejoin shows it: once, in order, at whatever width. The store is a list of blocks, so a shell that prints a lot costs almost nothing to keep.
-- **A shell takes typing again after it is rejoined.** The page waits for a resumed shell's replay to be fully on screen before it fits the terminal to the window. That word was lost on the way: a feature that watches for clipboard and notification instructions had replaced the terminal's write with one that dropped it. After any rejoin that replayed something, nothing the shell printed next was shown and the terminal stopped following the window's size until the person switched away and back. The published 0.3.0 has this too.
+- **A shell takes typing again after it is rejoined.** The page waits for a resumed shell's replay to be fully on screen before it fits the terminal to the window. That word was lost on the way: a feature that watches for clipboard and notification instructions had replaced the terminal's write with one that dropped it. After any rejoin that replayed something, nothing the shell printed next was shown and the terminal stopped following the window's size until the person switched away and back. 0.3.0 has this too.
 - **A replay is not answered or obeyed a second time.** Old output can ask the terminal where the cursor is. Answered again at a rejoin, the answer was typed into the shell and sat at the prompt as stray characters. Old output can tell the page to set the clipboard or raise a notification; obeyed again at each rejoin, the clipboard was overwritten with something old. The page no longer answers a question from a replay, and an instruction is carried only with output nobody has seen yet.
 
 ### Added
 
+- **The app says which version it is.** The tab title carries the version on both surfaces, Menu and Settings show it under their title where nothing scrolls, and `/health` reports it. It used to be known only to `townmouse --version`.
+- **No change ships without a version.** `npm run version:check` is the one definition of "the version is right": the version agrees in `package.json`, both lockfiles, the changelog and the release notes, each with one release date. Every pull request runs it against the last release tag and refuses a change to what ships unless the version is higher. At release time the same check runs before publishing. `npm run version:bump <version>` writes a new version into every place at once. The rule is written in `docs/PACKAGING.md`, under Versioning.
+- **The browser pane is smooth while a person watches it and quiet while they do not.** Chrome sends a picture each time the page repaints, up to 30 a second for one pane and 48 across all panes; before, one picture was taken a second, watched or not. On a Mac with two panes changing: 1.9 pictures a second before, 29 after, and a click reaches the page in about 6 ms instead of about 250. A pane that cannot be seen is not pictured at all. An agent's `observe` still takes its own picture and never waits behind a person's.
+- **Agents reach a pane only as far as the owner grants.** A pane belongs to whoever opened it. One the owner opened is Private to agents until the owner chooses View only or Allow control in that pane's header; the server enforces it on every route, not only in the page, so an agent cannot read, type into, move, resize or close a Private pane and sees none of its title, address, folder or output. An agent asks with `panes pane request <pane-id> --level view|control`, and the ask is shown under that pane's header. An agent's own panes, and the Orchestrator pane, are every agent's to use.
+- **A password field's value never comes back from a page**, on any route: not in an element catalog, not in the result of a click or of typing, not in the report of the focused field, and a password field cannot be waited on. Typing into the field still works, and the page still receives what was typed.
 - Shells have names (`Shell 1`, `Shell 2`, or a name chosen in the Sessions list), and the Sessions list states how many of the ten sessions are in use.
 - Agents can list, start, rename, show and close the shells they start in the terminal row: `panes session list|create|rename|activate|close` and `/api/sessions`, with the pane API's token. The agent guide describes them.
 - `tests/session-row.test.cjs` covers the row, closing (the real shell process), a reload, the agent API, the limit, three layouts and an app restart.
 - `tests/resume-replay.test.cjs` covers a shell rejoined again and again (switching, a reload, a new window, phone and desktop widths), output printed while nobody watched, typing after a rejoin, the cap on what is replayed, and a replay that asks a question or sets the clipboard.
-
-### Security
-
-- `GET /admin/sessions` and `POST /admin/sessions/:id/kill` are removed. Either could be called by any local process that could reach loopback, without the workspace token. The session list and close now live under `/api/sessions` behind the token; the owner's page uses its own WebSocket.
-- **A shell in the terminal row belongs to whoever started it**, as a pane does. The session routes first shipped letting any agent rename any shell, move the person's window onto any shell, and end any shell including one the person started, and they took `createdBy` from the request body. Now the key decides whose shell a new one is (`createdBy` in the body is ignored); on a shell the person started, rename, show and close answer an agent with 403 `OWNER_ONLY` and leave the shell as it was; and an agent's `session list` holds only the shells agents started, with `ownerStarted` counting the rest. An agent's `session list` therefore shows none of the person's shell names or folders. At the cap, an agent holding no shell it may close is told that the person started them all. This is a rule for agents using this API: it does not read or type into any shell, and it does not change the page's own WebSocket, which has never asked for a secret.
+- `tests/pane-stability.test.cjs`, `tests/browser-picture-rate.test.cjs`, `tests/pane-access.test.cjs`, `tests/pane-access-ui.test.cjs`, `tests/password-results.test.cjs`, `tests/owner-key.test.cjs` and `tests/check-version.test.mjs` cover the rest of the above; each fails on the version before.
 
 ### Changed
 
 - Session chips can no longer be dragged to reorder. The drag was announced only by the pointer shape, its order was never kept past a redraw, and neither keyboard nor touch could reach it. The row follows the order the shells were opened in.
+
+### Security
+
+- `GET /admin/sessions` and `POST /admin/sessions/:id/kill` are removed. Either could be called by any local process that could reach loopback, without the workspace token. The session list and close now live under `/api/sessions` behind the token; the owner's page uses its own WebSocket.
+- **A shell in the terminal row belongs to whoever started it**, as a pane does. The key decides whose shell a new one is (`createdBy` in the body is ignored); on a shell the person started, rename, show and close answer an agent with 403 `OWNER_ONLY` and leave the shell as it was; and an agent's `session list` holds only the shells agents started, with `ownerStarted` counting the rest. An agent's `session list` therefore shows none of the person's shell names or folders. At the cap, an agent holding no shell it may close is told that the person started them all. This is a rule for agents using this API: it does not read or type into any shell, and it does not change the page's own WebSocket, which has never asked for a secret.
+- Who is asking is read from the key presented, never from a field in the request. The person's page holds a key of its own that lives for one run of the server; agents hold the workspace token.
+- **The owner's key is not had by ordinary requests.** The page is handed its key only when it was opened as a navigation and asks from its own page. A program that merely fetches the page and then asks for the workspace is refused, in words that tell an agent what to do instead (`panes state`, then `panes pane request`). The single-browser workspace's route is guarded the same way.
+- **What these rules do not do.** They hold for agents that use the tools Townmouse gives them: the `panes` command, a pane's environment and the pane API. They do not hold against a program on the same Mac that presents itself as the owner's page, by sending a browser's navigation details on purpose, or that drives a real browser. That is what the next stage, agents separated from the owner, is for.
 
 ## [0.3.0] — 2026-11-28
 

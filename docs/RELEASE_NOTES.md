@@ -58,6 +58,16 @@ That is the pitch. The rest is details.
 
 ---
 
+## 0.4.0 — It says what it is, and stays where you put it (2026-11-29)
+
+Four things were asked of this release, which also carries 0.3.0:
+
+- **The version is in front of you.** On the tab, in Menu, in Settings, and in `/health`. And no change can ship without a higher version: a check runs on every pull request and again before publishing.
+- **A browser pane stays put.** Clicking, pinching and zoom keys no longer resize it or the workspace, a new pane is ready for its address, and your typing no longer lands in the terminal. While you watch, the page is smooth (about 30 pictures a second); while you do not, nothing is spent on it.
+- **The top row tells the truth.** One chip for each shell that exists, each with a name and a close button that asks first. A shell is no longer killed five minutes after you look away, and one you come back to shows what it last showed and takes your typing at once.
+- **An agent gets only what you grant.** Your panes are Private until you say View only or Allow control; an agent asks and you answer in the pane. A password field takes typing and never gives the value back. Agents can manage the shells they started, and not the ones you started.
+
+Read the limits before trusting the last point: the rules hold for agents that use Townmouse's own tools. They are not a wall against a program already running under your account on the same machine.
 ## 0.3.0 — Its own name, place and button (2026-11-28)
 
 Townmouse and TerminalOne, the engine it embeds, can now be installed on one Mac without Townmouse taking TerminalOne's place:
@@ -89,7 +99,7 @@ A patch release for two boundaries found after 0.2.0 was tagged:
 
 Townmouse was seeded on 2026-11-14 from TerminalOne commit `dd0cbde6` ("Preserve recovered TerminalOne glass browser workspace"), originally branch `dot/recover-terminalone-20261114`. The engine stays the canonical simple PTY. The browser workspace, agent browser, view/control grants, and workspace interface live here; they do not go upstream into TerminalOne.
 
-Product version: 0.3.0, released 2026-11-28.
+Product version: 0.4.0, released 2026-11-29.
 
 ---
 
@@ -190,7 +200,7 @@ Townmouse is AGPL-3.0-only. If you run this software, or a modified version of i
 │  DOCUMENT METADATA                                        │
 ├──────────────────────────────────────────────────────────┤
 │  Classification:   Pre-Release Notes                      │
-│  Product:          Townmouse 0.3.0 (2026-11-28)           │
+│  Product:          Townmouse 0.4.0 (2026-11-29)           │
 │  Engine:           TerminalOne v1.0.0 (2026-06-22)        │
 │  Cat Supervision:  Bella Approved (keyboard walked on)    │
 │  Bowser Status:    Monitoring routers, sitting on tabs    │

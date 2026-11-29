@@ -396,7 +396,9 @@ eleventh is refused with that reason.
   the window moves to the next one. If it was the only one, the terminal area
   says so and offers Start a shell. A shell is never started on your behalf.
 
-A reload brings back the same row and the same current shell. An app restart
+A reload brings back the same row and the same current shell. Come back to a
+shell by any route, a switch, a reload or a window opened anew, and it shows
+its recent output, once, and takes your typing at once. An app restart
 ends every shell, because each shell is a process of the app. Afterwards the
 window shows one new shell and says that the earlier ones ended. Nothing from
 before is listed as if it were still running.

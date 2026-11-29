@@ -117,7 +117,8 @@ function stopChild(child) {
 }
 
 let ownerCookie = '';
-async function request(method, route, { body, token, timeoutMs = 30000 } = {}) {
+let ownerKey = '';
+async function request(method, route, { body, token, owner = false, timeoutMs = 30000 } = {}) {
   if (!ownerCookie) {
     const page = await fetch(`${BASE}/panes.html`, { headers: { Accept: 'text/html' } });
     const cookies = typeof page.headers.getSetCookie === 'function' ? page.headers.getSetCookie() : [page.headers.get('set-cookie')];
@@ -127,7 +128,16 @@ async function request(method, route, { body, token, timeoutMs = 30000 } = {}) {
   }
   const headers = {};
   if (token) headers[TOKEN_HEADER] = token;
-  else headers.Cookie = ownerCookie;
+  else if (owner) {
+    // What the owner's page holds: its key for this server run, handed over by
+    // the route that answers the page alone.
+    if (!ownerKey) {
+      const boot = await fetch(`${BASE}/api/panes/bootstrap`, { headers: { Cookie: ownerCookie } });
+      ownerKey = ((await boot.json()) || {}).ownerKey;
+      if (!ownerKey) throw new Error('the owner page did not receive its key');
+    }
+    headers['X-Townmouse-Owner'] = ownerKey;
+  } else headers.Cookie = ownerCookie;
   if (body !== undefined) headers['Content-Type'] = 'application/json';
   const started = Date.now();
   const response = await fetch(BASE + route, {
@@ -426,7 +436,9 @@ const waitForPicture = (page, mark, timeout = 20000) => page.waitForFunction(
       // Switched the way the page's own tab strip does it.
       const firstTab = (await request('GET', '/api/panes/state', { token })).body.activeTabId;
       const secondTab = (await request('POST', '/api/panes/tabs', { token, body: { title: 'Other', createdBy: 'agent' } })).body;
-      await request('POST', '/api/panes/active', { token, body: { tabId: secondTab.id } });
+      // As the owner's page: an agent may not move the person between the
+      // owner's tabs.
+      await request('POST', '/api/panes/active', { owner: true, body: { tabId: secondTab.id } });
       await page.evaluate(() => window.__panes.refresh());
       await page.waitForFunction((id) => window.__panes.state().activeTabId === id, { timeout: 10000 }, secondTab.id);
       await wait(800);
@@ -436,7 +448,7 @@ const waitForPicture = (page, mark, timeout = 20000) => page.waitForFunction(
       const asked = requests.filter((entry) => entry.at >= mark);
       assert.strictEqual(asked.length, 0, `${asked.length} requests for the pane's picture in 3 s while its tab is not the active one`);
       // Back to the first tab.
-      await request('POST', '/api/panes/active', { token, body: { tabId: firstTab } });
+      await request('POST', '/api/panes/active', { owner: true, body: { tabId: firstTab } });
       await page.evaluate(() => window.__panes.refresh());
       await page.waitForSelector('.pane-browser .browser-image', { timeout: 10000 });
       const shown = await page.evaluate(countPictures, '.pane-browser .browser-image');

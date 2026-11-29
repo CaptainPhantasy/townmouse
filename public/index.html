@@ -1214,9 +1214,22 @@
    // The frame can land after this terminal was disposed (a quick switch, or
    // the last shell being closed), so check it is still here.
    requestAnimationFrame(() => { if (!resumeReplay && fitAddon) fitAddon.fit(); });
-   // Web-font metrics can land after the first paint; refit once they settle.
-   if (document.fonts && document.fonts.ready) {
-    document.fonts.ready.then(() => scheduleFit()).catch(() => {});
+   // The grid is measured with whatever font is in place when the terminal is
+   // opened, and measured again only when its font setting is set to a new
+   // value. A web font that arrives after that leaves the grid with the
+   // stand-in font's line spacing for good, and a later fit keeps it, because
+   // a fit reuses the last measurement. So each time a font finishes loading,
+   // set the font again with one more stand-in at the end of the stack (a new
+   // value, never reached), which makes the terminal measure, and then fit.
+   const refitForFont = () => {
+    if (!term) return;
+    term.options.fontFamily = `${STYLES[currentStyle]}, monospace`;
+    scheduleFit();
+   };
+   if (document.fonts) {
+    document.fonts.addEventListener('loadingdone', refitForFont);
+    addTerminalResource(() => document.fonts.removeEventListener('loadingdone', refitForFont));
+    document.fonts.ready.then(refitForFont).catch(() => {});
    }
 
 

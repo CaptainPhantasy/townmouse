@@ -8,14 +8,17 @@ const os = require('os');
 const path = require('path');
 
 const api = (process.env.TOWNMOUSE_API || 'http://127.0.0.1:11002/api/panes').replace(/\/$/, '');
+// The shells in the owner's terminal row answer beside the pane API, with the
+// same token.
+const sessionApi = api.replace(/\/api\/panes$/, '') + '/api/sessions';
 let token = process.env.TOWNMOUSE_TOKEN || '';
 if (!token) {
   try { token = fs.readFileSync(path.join(os.homedir(), '.townmouse', 'pane-token'), 'utf8').trim(); } catch (_) { /* reported below */ }
 }
 
-async function call(method, suffix, body) {
+async function call(method, suffix, body, base = api) {
   if (!token) throw new Error('No workspace token. Run from a Townmouse terminal pane or set TOWNMOUSE_TOKEN.');
-  const res = await fetch(api + suffix, {
+  const res = await fetch(base + suffix, {
     method,
     headers: { 'Content-Type': 'application/json', 'X-Townmouse-Token': token },
     // A hung server must not hang the agent. Long enough for a 120s bounded
@@ -87,6 +90,21 @@ function paneTarget(list, verb) {
   const paneId = process.env.TOWNMOUSE_PANE_ID || '';
   if (!paneId) throw new Error(`${verb} requires a pane id, or TOWNMOUSE_PANE_ID (run inside a Townmouse pane).`);
   return { paneId, rest: list };
+}
+
+// A shell session is named by its id, by the first 8 or more characters of
+// its id, or by its name when no other session has the same one.
+async function sessionTarget(reference, verb) {
+  const wanted = String(reference || '').trim();
+  if (!wanted) throw new Error(`${verb} requires a session: its name, its id, or the start of its id.`);
+  const state = await call('GET', '', undefined, sessionApi);
+  const sessions = Array.isArray(state.sessions) ? state.sessions : [];
+  const exact = sessions.find((session) => session.id === wanted || session.name === wanted);
+  if (exact) return exact;
+  const partial = /^[0-9a-f-]{8,}$/i.test(wanted) ? sessions.filter((session) => session.id.startsWith(wanted)) : [];
+  if (partial.length > 1) throw new Error(`“${wanted}” matches ${partial.length} sessions; use more of the id.`);
+  if (partial.length === 1) return partial[0];
+  throw new Error(`No session is named “${wanted}”. Run: panes session list`);
 }
 
 async function main() {
@@ -317,6 +335,41 @@ async function main() {
         throw new Error(`Unknown browser action: ${verb}`);
     }
   }
+  // Shell sessions: the shells in the owner's terminal row. A session is named
+  // by its name, its id, or the start of its id.
+  if (scope === 'session') {
+    const options = args(rest);
+    if (action === 'list') {
+      print(await call('GET', '', undefined, sessionApi));
+      return;
+    }
+    if (action === 'create') {
+      print(await call('POST', '', {
+        name: options.name,
+        cwd: options.cwd,
+        activate: options.activate === true,
+        createdBy: 'agent'
+      }, sessionApi));
+      return;
+    }
+    if (action === 'rename') {
+      const target = await sessionTarget(options._[0], 'session rename');
+      if (!options.name) throw new Error('session rename requires --name TEXT.');
+      print(await call('PATCH', `/${target.id}`, { name: options.name }, sessionApi));
+      return;
+    }
+    if (action === 'activate') {
+      const target = await sessionTarget(options._[0], 'session activate');
+      print(await call('POST', `/${target.id}/activate`, {}, sessionApi));
+      return;
+    }
+    if (action === 'close') {
+      const target = await sessionTarget(options._[0], 'session close');
+      print(await call('DELETE', `/${target.id}`, undefined, sessionApi));
+      return;
+    }
+    throw new Error(`Unknown session action: ${action}. Run: panes help`);
+  }
   const a = args(rest);
   if (scope === 'attach') {
     const attachArgs = args([action, ...rest].filter((value) => value !== undefined));
@@ -386,6 +439,13 @@ async function main() {
   panes pane close <pane-id>
   panes attach <file> [--pane <pane-id>] [--type MIME]
   panes active --tab <tab-id> [--pane <pane-id>]
+
+  Shell sessions (the shells in the owner's terminal row; <session> is a name, an id, or the start of an id):
+  panes session list
+  panes session create [--name TEXT] [--cwd PATH] [--activate]
+  panes session rename <session> --name TEXT
+  panes session activate <session>          Moves the owner's view; only when they asked.
+  panes session close <session>             Ends the shell. It cannot be undone.
 
 Exit codes: 0 done, 1 failed/missing, 3 still running, 4 stale target.
 Environment: TOWNMOUSE_API, TOWNMOUSE_TOKEN, TOWNMOUSE_TAB_ID, TOWNMOUSE_PANE_ID.`);

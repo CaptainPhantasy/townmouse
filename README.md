@@ -24,10 +24,13 @@ so the two products run side by side on one machine.
 
 ## What it does (Or: Fewer tabs, more work)
 
-- **Terminal.** A real PTY with your shell, session resume, the key bar, themes,
-  and the existing terminal feature modules. The session pill opens a switcher
-  with every named shell and a New session action. The footer shows the shell,
-  working directory, and uptime. The terminal does not pretend to be a text box.
+- **Terminal.** A real PTY with your shell, the key bar, themes, and the
+  existing terminal feature modules. Every shell you open is a session with a
+  chip in the top row: click a chip to go back to that shell, close it from its
+  chip or from the Sessions list, and give it a name in the list. A shell keeps
+  running while you look at another one, until you close it or the app stops;
+  at most ten run at once. The footer shows the shell, working directory, and
+  uptime. The terminal does not pretend to be a text box.
 - **Pane workspace.** The native path for agent work. Open `/panes.html` for a
   2x2 grid of up to four live panes per tab, each one a terminal or a browser
   page. The orchestrator agent creates and drives them through the injected
@@ -326,6 +329,59 @@ working directories, browser URLs, pane order, and the active tab are saved in
 does not survive its server. The layout does; the client sees a new epoch and
 is told that scrollback and running jobs were not restored.
 
+## Shell sessions (Or: every shell is accounted for)
+
+Every shell on the terminal screen is a session, and the top row lists them:
+one chip per live shell, in the order you opened them. A chip names its shell
+(`Shell 1`, `Shell 2`, or a name you give it), the current one is marked, and
+the title reads `Townmouse / <name>`. Clicking a chip, or pressing Enter on it
+from the keyboard, always takes you to that shell. It never starts another.
+Left and Right move between chips. On a phone the chips give way to the
+Sessions list, which the session pill opens.
+
+A shell keeps running while you look at another one, and after you close the
+browser or the computer sleeps, until you close it or the app stops. At most
+ten run at once. The Sessions list says how many are in use, and starting an
+eleventh is refused with that reason.
+
+### For a person (Or: three things to do with a shell)
+
+- **Switch.** Click a chip, or open the session pill (it names the current
+  shell) and choose from the list.
+- **Name.** In the Sessions list, press the pencil beside a shell. Enter
+  saves; Escape keeps the old name. Names are unique.
+- **Close.** Press the × on a chip, or Close in the list, or Close terminal in
+  Tools. Every close asks first and names the shell. Confirming ends that
+  shell and anything still running in it. If you closed the shell you were in,
+  the window moves to the next one. If it was the only one, the terminal area
+  says so and offers Start a shell. A shell is never started on your behalf.
+
+A reload brings back the same row and the same current shell. An app restart
+ends every shell, because each shell is a process of the app. Afterwards the
+window shows one new shell and says that the earlier ones ended. Nothing from
+before is listed as if it were still running.
+
+### For an agent (Or: the same list, the same actions)
+
+The shells in the terminal row answer under `/api/sessions` with the same
+workspace token as the pane API, and in the command-line tool as
+`panes session`:
+
+```bash
+"$TOWNMOUSE_PANES_CLI" session list
+"$TOWNMOUSE_PANES_CLI" session create --name build --cwd ~/code/app
+"$TOWNMOUSE_PANES_CLI" session rename "Shell 3" --name tests
+"$TOWNMOUSE_PANES_CLI" session activate build    # only when the owner asked to see it
+"$TOWNMOUSE_PANES_CLI" session close tests
+```
+
+A session is named by its name, its id, or the first eight or more characters
+of its id. Creating and renaming leave the shell the owner is looking at
+alone, and the owner sees each change in the row at once. `activate` is the
+one action that moves the owner's view: every open Townmouse terminal window
+shows that shell. Close the shells you start. They do not go away on their
+own.
+
 ## The single-browser workspace (Or: The compatibility wing)
 
 The pane workspace is the native path. The original single-browser workspace
@@ -363,6 +419,8 @@ agent work in the pane workspace, use the injected environment and
   process with host access.
 - Browser sessions and grants live in memory. Restarting the server closes them;
   saved browser profiles and seamless session persistence are not implemented.
+- Shell sessions are processes of the app. Each keeps running, with or without
+  a viewer, until it is closed; all of them end when the app stops.
 - Browser audio, native file-picker and download dialogs, extensions, and
   password-manager integration are not provided. Dropped files use the
   attachment path above.

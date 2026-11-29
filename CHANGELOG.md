@@ -4,6 +4,32 @@ All notable changes to Townmouse and the TerminalOne engine it embeds.
 
 Townmouse is version 0.3.0 and is licensed AGPL-3.0-only. The 1.0.x entries below are the engine's inherited release history; the version numbers and dates stay exactly where history put them.
 
+## [Unreleased]
+
+### Fixed
+
+- **The top row lists the shells that exist, one chip each.** Two parts of the page each kept a record of sessions in the browser's storage, under two different keys per session, so the row grew two chips per shell, showed only the last five, and kept chips for shells that had ended. A chip labelled with the short session code could not be resumed, and clicking it printed `[resume unavailable — starting fresh shell]` and started another shell. The row is now the server's list, sent to the page whenever it changes and rebuilt on every load. A chip is a named button that switches to its shell and never starts one.
+- **A shell is no longer killed five minutes after nobody is looking.** A shell with no viewer was cleaned up while its chip stayed. A shell now keeps running until it is closed, its shell exits, or the app stops.
+- **Shells can be closed.** Every shell has a close control on its chip and in the Sessions list, and Tools keeps Close terminal. Each asks first, names the shell and says what the window will show next; confirming ends the shell process. Until now nothing could end a shell short of stopping the app.
+- **A shell that cannot be resumed is announced, not replaced.** A page whose shell was gone started a new one with a line of yellow text. It now says what happened, as far as that is known (the app was restarted; the shell was closed), and lands on a shell that exists or on one clear action. A window with no shell no longer reconnects into a new shell on its own.
+- The title names the shell being viewed. It was fixed text, so it could disagree with the footer. The footer also keeps the shell and folder after a first load.
+- Reloading a page no longer pastes a saved copy of the last screen on top of the resumed shell.
+- Opening the Sessions list no longer wraps the + button onto a second line.
+
+### Added
+
+- Shells have names (`Shell 1`, `Shell 2`, or a name chosen in the Sessions list), and the Sessions list states how many of the ten sessions are in use.
+- Agents can list, start, rename, show and close the shells in the terminal row: `panes session list|create|rename|activate|close` and `/api/sessions`, with the pane API's token. The agent guide describes them.
+- `tests/session-row.test.cjs` covers the row, closing (the real shell process), a reload, the agent API, the limit, three layouts and an app restart.
+
+### Security
+
+- `GET /admin/sessions` and `POST /admin/sessions/:id/kill` are removed. Either could be called by any local process that could reach loopback, without the workspace token. The session list and close now live under `/api/sessions` behind the token; the owner's page uses its own WebSocket.
+
+### Changed
+
+- Session chips can no longer be dragged to reorder. The drag was announced only by the pointer shape, its order was never kept past a redraw, and neither keyboard nor touch could reach it. The row follows the order the shells were opened in.
+
 ## [0.3.0] — 2026-11-28
 
 ### Changed

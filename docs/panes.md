@@ -191,6 +191,44 @@ token in `X-Townmouse-Token`; the API also accepts `Authorization: Bearer
 <token>`. The owner bootstrap route is separate: an agent token cannot bootstrap
 the owner workspace.
 
+### Shell sessions
+
+The shells in the owner's terminal row (`/`, the terminal screen) answer under
+`/api/sessions`, with the same token:
+
+```sh
+"$TOWNMOUSE_PANES_CLI" session list
+"$TOWNMOUSE_PANES_CLI" session create [--name TEXT] [--cwd PATH] [--activate]
+"$TOWNMOUSE_PANES_CLI" session rename <session> --name TEXT
+"$TOWNMOUSE_PANES_CLI" session activate <session>
+"$TOWNMOUSE_PANES_CLI" session close <session>
+```
+
+A `<session>` is its name, its full id, or the first eight or more characters
+of its id. A start of an id that matches more than one session is refused, and
+so is a name that does not exist; `session list` shows both.
+
+`session list` returns every shell the owner can see in the row, in the row's
+order: its `id`, `name`, `command`, `cwd`, who started it (`createdBy`), when
+it was started and last viewed, how many windows are viewing it (`viewers`),
+whether it is the one the owner is viewing (`active`), and the limit (`max`).
+`activeSessionId` names the shell the owner looked at last.
+
+`session create` starts a shell nobody is viewing. It appears in the owner's
+row at once and does not change which shell the owner is looking at, unless
+`--activate` is passed. `--cwd` must be an existing directory; `--name` is at
+most 40 characters and unique. `session rename` gives a shell a name the owner
+can read. `session close` ends the shell and anything running in it; a window
+that was viewing it moves to another shell and says so. It cannot be undone.
+
+`session activate` is the one action that moves the owner's view: every open
+Townmouse terminal window shows that shell. The ground rule applies: use it
+when the owner asked to see that shell.
+
+A shell keeps running after you stop looking at it, until it is closed or the
+app stops, and at most ten run at once (a refused `create` says so). Close the
+shells you start.
+
 ## Wire facts
 
 - Terminal output is an SSE stream at
@@ -226,7 +264,19 @@ the owner workspace.
   warns that terminal scrollback and running jobs are gone.
 - Owner bootstrap (`GET /api/panes/bootstrap`) requires the HttpOnly owner
   cookie minted on page navigation. A pane token receives 403 there; the token
-  is accepted by the pane API and by attachment uploads.
+  is accepted by the pane API, by attachment uploads and by the shell-session
+  API.
+- Shell sessions: `GET /api/sessions` returns `{ epoch, sessions, activeSessionId,
+  max, activation }`. `POST /api/sessions` takes `{ name?, cwd?, createdBy?,
+  activate? }` and answers 200 with the session, 409 at the cap or for a name
+  in use, 400 for a name or folder that cannot be used.
+  `PATCH /api/sessions/<id>` takes `{ name }`. `POST /api/sessions/<id>/activate`
+  answers `{ activated, windows }`. `DELETE /api/sessions/<id>` answers
+  `{ closed, ...state }`. An unknown session is 404. `epoch` is minted per app
+  run; a different one means the app was restarted. The owner's page drives the
+  same actions over its own WebSocket and is sent the list on every change, so
+  the row, the list and this API are one list. `GET /health` counts the same
+  shells in `sessions`.
 
 The workspace limits are real. The token is real. The panes are real. The old
 way copied a connection string between the browser and the terminal; this one

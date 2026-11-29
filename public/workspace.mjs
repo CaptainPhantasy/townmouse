@@ -27,6 +27,7 @@ const icons = {
   sync: 'M4 12a8 8 0 0 1 14-5M20 12a8 8 0 0 1-14 5M18 3v4h-4M6 21v-4h4',
   dot: 'M12 10a2 2 0 1 0 0 4 2 2 0 0 0 0-4z',
   session: 'M4 5h16v14H4zM8 5v14M12 9h4M12 13h4',
+  edit: 'M17 3a2.83 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5L17 3z',
   split: 'M4 4h16v16H4zM12 4v16M8 8h1m-1 4h1m-1 4h1'
 };
 const icon = (name) => '<svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="' + icons[name] + '"/></svg>';
@@ -184,17 +185,20 @@ export async function init(T1) {
   sessionMenu.setAttribute('aria-label', 'Terminal sessions');
   sessionMenu.innerHTML =
     '<header><div><small>Terminal sessions</small><h2>Sessions</h2></div><button id="session-menu-close" type="button">Done</button></header>' +
-    '<div id="session-menu-list" class="drawer-list"></div>' +
-    '<button id="session-menu-new" type="button" class="drawer-row">' + icon('plus') + '<span class="drawer-row-copy"><span class="drawer-row-name">New session</span><span class="drawer-row-desc">Start another shell</span></span></button>';
+    '<p class="session-menu-count" id="session-menu-count" role="status"></p>' +
+    '<div id="session-menu-list" class="drawer-list" role="list" aria-label="Shells"></div>' +
+    '<button id="session-menu-new" type="button" class="drawer-row">' + icon('plus') + '<span class="drawer-row-copy" data-desc="Start another shell"><span class="drawer-row-name">New session</span></span></button>';
   body.append(sessionMenu);
 
+  // One confirmation for every close, from a chip, from the Sessions list or
+  // from Tools. It names the shell and says what happens next.
   const closeConfirm = document.createElement('dialog');
   closeConfirm.className = 'workspace-drawer workspace-confirm';
   closeConfirm.id = 'close-confirm';
-  closeConfirm.setAttribute('aria-label', 'Close terminal?');
+  closeConfirm.setAttribute('aria-labelledby', 'close-confirm-title');
   closeConfirm.innerHTML =
-    '<header><div><small>Session</small><h2>Close terminal?</h2></div></header>' +
-    '<p>This ends the shell and clears the saved session on this page.</p>' +
+    '<header><div><small>Session</small><h2 id="close-confirm-title">Close terminal?</h2></div></header>' +
+    '<p id="close-confirm-text"></p>' +
     '<div class="confirm-actions"><button id="close-confirm-cancel" type="button">Cancel</button><button id="close-confirm-close" type="button" class="danger">Close terminal</button></div>';
   body.append(closeConfirm);
 
@@ -249,8 +253,9 @@ export async function init(T1) {
   newSessionRow.setAttribute('aria-label', 'New session. Start another shell.');
   newSessionRow.innerHTML = icon('plus') + '<span class="drawer-row-copy"><span class="drawer-row-name">New session</span><span class="drawer-row-desc">Start another shell</span></span>';
   newSessionRow.addEventListener('click', () => {
-    const plus = document.querySelector('.t1session-new');
-    if (plus) plus.click();
+    // The same guarded action the header's + uses: at the session limit it
+    // opens the Sessions list instead of starting one.
+    window.__terminalOne?.requestNewSession?.();
   });
   $('drawer-session').prepend(newSessionRow);
 
@@ -337,15 +342,35 @@ export async function init(T1) {
     $('tool-empty').hidden = matches > 0 || !value;
   }
 
-  // ── Session identity and visible reconnect ─────────────────────────────────
+  // ── Sessions: the pill, the list and the confirmation ─────────────────────
+  // All three read one thing, the server's list, which the page script keeps
+  // and announces as `t1:session-ready` and `t1:sessions-change`. None of them
+  // keeps a list of its own. An earlier version did (session names in
+  // localStorage), which is how chips for ended shells came to stay.
   const statusWrap = header.querySelector('.statuswrap');
+  const sessionApi = () => window.__terminalOne || {};
+  const sessionsNow = () => sessionApi().sessions?.() || [];
+  const sessionViewNow = () => sessionApi().sessionView?.() || { state: 'connecting', current: null, max: 0, known: false };
+
   const sessionPill = document.createElement('button');
   sessionPill.type = 'button';
   sessionPill.className = 'workspace-session-pill';
   sessionPill.id = 'workspace-session-pill';
   sessionPill.setAttribute('aria-haspopup', 'dialog');
+  sessionPill.setAttribute('aria-controls', 'session-menu');
+  sessionPill.setAttribute('aria-expanded', 'false');
   sessionPill.setAttribute('aria-label', 'Sessions');
-  sessionPill.hidden = true;
+  // The label is its own element so a long one is cut with an ellipsis while
+  // the chevron that says "this opens a list" stays in view. The folder is a
+  // separate span: it is the first thing the header gives up.
+  const sessionPillLabel = document.createElement('span');
+  sessionPillLabel.className = 'workspace-session-pill-label';
+  const sessionPillName = document.createElement('span');
+  sessionPillName.className = 'workspace-session-pill-name';
+  const sessionPillFolder = document.createElement('span');
+  sessionPillFolder.className = 'workspace-session-pill-folder';
+  sessionPillLabel.append(sessionPillName, sessionPillFolder);
+  sessionPill.append(sessionPillLabel);
   header.insertBefore(sessionPill, statusWrap);
 
   const reconnect = document.createElement('button');
@@ -356,100 +381,283 @@ export async function init(T1) {
   reconnect.hidden = true;
   header.insertBefore(reconnect, statusWrap);
 
-  function updateSessionPill() {
-    const footer = $('footerMeta')?.textContent || '';
-    const session = $('sessionInfo')?.textContent || '';
-    const cwdMatch = footer.match(/·\s*(.+?)(?:\s*·|$)/);
-    const cwd = cwdMatch ? cwdMatch[1].trim() : '';
-    const base = cwd.split('/').filter(Boolean).pop();
-    const idMatch = session.match(/session\s+([a-f0-9-]+)/i);
-    const fullId = $('sessionInfo')?.dataset.sessionId || '';
-    const sessionId = fullId || (idMatch ? idMatch[1] : '');
-    sessionPill.textContent = base ? 'Shell · ' + base : 'Shell';
-    sessionPill.title = sessionId ? 'Session ' + sessionId : 'Shell session';
-    sessionPill.setAttribute('aria-label', 'Sessions. ' + (base ? 'Shell · ' + base : 'Shell'));
-    sessionPill.hidden = false;
-    if (sessionId) {
-      const names = window.__terminalOne?.sessionNames?.() || {};
-      if (!names[sessionId]) window.__terminalOne?.renameSession?.(sessionId, sessionId.slice(0, 8));
-    }
+  const baseName = (value) => String(value || '').split('/').filter(Boolean).pop() || '';
+  function ago(from) {
+    const ms = from ? Date.now() - from : 0;
+    if (!from || ms < 60_000) return 'just now';
+    if (ms < 3_600_000) return `${Math.floor(ms / 60_000)}m ago`;
+    if (ms < 86_400_000) return `${Math.floor(ms / 3_600_000)}h ago`;
+    return `${Math.floor(ms / 86_400_000)}d ago`;
   }
 
-  async function renderSessionMenu() {
+  // The pill names the shell this window is in and opens the list.
+  function renderSessionPill() {
+    const view = sessionViewNow();
+    const current = view.state === 'live' ? view.current : null;
+    const name = current?.name || '';
+    const folder = current?.cwd ? baseName(current.cwd) : '';
+    sessionPillName.textContent = name || (view.state === 'ended' ? 'Sessions' : 'Shell');
+    sessionPillFolder.textContent = name && folder ? ` · ${folder}` : '';
+    sessionPill.title = name
+      ? `Sessions. Current shell: ${name}${current?.cwd ? ` (${current.cwd})` : ''}`
+      : 'Sessions';
+    sessionPill.setAttribute('aria-label', name ? `Sessions. Current shell: ${name}` : 'Sessions');
+  }
+
+  function iconButton(name, label, part, run) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = `session-row-action session-row-${part}`;
+    button.dataset.part = part;
+    button.setAttribute('aria-label', label);
+    button.title = label;
+    button.innerHTML = icon(name);
+    button.addEventListener('click', run);
+    return button;
+  }
+
+  function renderSessionMenu() {
     const list = $('session-menu-list');
+    const view = sessionViewNow();
+    const sessions = sessionsNow();
+    const currentId = view.current?.id || '';
+    // A row being renamed keeps its input; its rename redraws the list.
+    if (list.querySelector('.session-row.renaming')) return;
+    const focusedRow = document.activeElement?.closest?.('.session-row');
+    const focusKey = focusedRow
+      ? { id: focusedRow.dataset.sessionId, part: document.activeElement.dataset.part || 'main' }
+      : null;
     list.innerHTML = '';
-    const current = $('sessionInfo')?.dataset.sessionId || (($('sessionInfo')?.textContent || '').match(/session\s+([a-f0-9-]+)/i) || [])[1] || '';
-    const names = window.__terminalOne?.sessionNames?.() || {};
-    const sessions = new Map();
-    try {
-      const response = await fetch('/admin/sessions', { cache: 'no-store' });
-      if (response.ok) {
-        const body = await response.json();
-        for (const session of body.sessions || []) sessions.set(session.id, session);
-      }
-    } catch (_) { /* the current session still renders below */ }
-    if (current) sessions.set(current, sessions.get(current) || { id: current });
-    let added = 0;
-    for (const [id, info] of sessions) {
-      const name = names[id] || id.slice(0, 8);
-      const active = id === current;
-      const row = document.createElement('button');
-      row.type = 'button';
-      row.className = 'drawer-row' + (active ? ' active' : '');
-      const detail = active ? 'Current session' : (info.resumable === false ? 'Attached shell' : 'Switch to this session');
-      row.innerHTML = icon('session') + '<span class="drawer-row-copy"><span class="drawer-row-name">' + escapeHtml(name) + '</span><span class="drawer-row-desc">' + detail + '</span></span>';
-      row.onclick = () => {
-        sessionMenu.close();
-        if (!active) window.__terminalOne?.switchSession?.(id);
-      };
-      list.append(row);
-      added += 1;
-    }
-    if (!added) {
+    for (const session of sessions) {
+      const current = session.id === currentId;
+      // The folder by name; the whole path is in the tooltip. A row is narrow.
+      const facts = [
+        session.createdBy === 'agent' ? 'started by agent' : '',
+        session.cwd ? baseName(session.cwd) : '',
+        `started ${ago(session.createdAt)}`
+      ].filter(Boolean).join(' · ');
       const row = document.createElement('div');
-      row.className = 'drawer-row';
-      row.innerHTML = icon('session') + '<span class="drawer-row-copy"><span class="drawer-row-name">Current shell</span><span class="drawer-row-desc">One session</span></span>';
+      row.className = 'session-row' + (current ? ' active' : '');
+      row.dataset.sessionId = session.id;
+      row.setAttribute('role', 'listitem');
+      const main = document.createElement('button');
+      main.type = 'button';
+      main.className = 'drawer-row session-row-main' + (current ? ' active' : '');
+      main.dataset.part = 'main';
+      if (current) main.setAttribute('aria-current', 'true');
+      main.setAttribute('aria-label', `${session.name}. ${current ? 'Current session' : 'Switch to this session'}`);
+      if (session.cwd) main.title = session.cwd;
+      main.innerHTML = icon('session') + '<span class="drawer-row-copy"><span class="drawer-row-name session-row-name"></span></span>';
+      main.querySelector('.session-row-name').textContent = session.name;
+      main.querySelector('.drawer-row-copy').dataset.desc = current
+        ? (facts ? `Current session · ${facts}` : 'Current session')
+        : facts || 'Switch to this session';
+      main.addEventListener('click', () => {
+        sessionMenu.close();
+        sessionApi().switchSession?.(session.id);
+      });
+      row.append(
+        main,
+        iconButton('edit', `Rename ${session.name}`, 'rename', () => startRename(row, session)),
+        // The list is left open here so the confirmation knows to come back
+        // to it afterwards.
+        iconButton('close', `Close ${session.name}`, 'close', () => requestClose(session.id))
+      );
       list.append(row);
+    }
+    if (!sessions.length) {
+      const empty = document.createElement('p');
+      empty.className = 'session-menu-empty';
+      empty.textContent = view.state === 'ended'
+        ? 'No shell is open. Start one below.'
+        : 'No shell is open besides this one.';
+      list.append(empty);
+    }
+    // The limit is stated where the person would hit it.
+    const max = view.max || 0;
+    const atLimit = Boolean(max && sessions.length >= max);
+    $('session-menu-count').textContent = max
+      ? (atLimit ? `All ${max} sessions are in use` : `${sessions.length} of ${max} sessions in use`)
+      : '';
+    $('session-menu-new').disabled = atLimit;
+    $('session-menu-new').querySelector('.drawer-row-copy').dataset.desc = atLimit
+      ? 'Close a session above to start another'
+      : 'Start another shell';
+    if (focusKey) {
+      const row = list.querySelector(`.session-row[data-session-id="${focusKey.id}"]`);
+      const target = row?.querySelector(`[data-part="${focusKey.part}"]`) || list.querySelector('.session-row [data-part="main"]');
+      target?.focus({ preventScroll: true });
     }
   }
 
-  sessionPill.addEventListener('click', () => {
-    dockTrigger = sessionPill;
-    void renderSessionMenu().finally(() => {
-      closeOtherDocks(sessionMenu);
-      if (!sessionMenu.open) sessionMenu.show();
-      sessionMenu.querySelector('.drawer-row')?.focus();
+  // A name is edited in the row itself: Enter saves, Escape or leaving keeps
+  // the old one. The name is kept by the server, so every window sees it.
+  function startRename(row, session) {
+    if (row.classList.contains('renaming')) return;
+    const main = row.querySelector('.session-row-main');
+    const name = main.querySelector('.drawer-row-name');
+    const copy = main.querySelector('.drawer-row-copy');
+    const before = name.textContent;
+    const described = copy.dataset.desc;
+    const restore = (refocus = false) => {
+      row.classList.remove('renaming');
+      name.textContent = before;
+      copy.dataset.desc = described;
+      // After Escape the keyboard goes back to the row's control. After a
+      // click elsewhere it stays where the person put it.
+      if (refocus && row.isConnected) row.querySelector('.session-row-rename')?.focus({ preventScroll: true });
+    };
+    row.classList.add('renaming');
+    copy.dataset.desc = 'Enter saves · Escape keeps the old name';
+    name.textContent = '';
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.className = 'session-row-input';
+    input.value = before;
+    input.maxLength = 40;
+    input.autocomplete = 'off';
+    input.spellcheck = false;
+    input.setAttribute('aria-label', `New name for ${before}`);
+    name.append(input);
+    input.focus();
+    input.select();
+    let settled = false;
+    const finish = async (save, refocus = false) => {
+      if (settled) return;
+      settled = true;
+      const wanted = input.value;
+      if (!save || wanted.trim() === before) {
+        restore(refocus);
+        return;
+      }
+      // The row is let go before the answer so the list the server then
+      // broadcasts can redraw it with the new name.
+      row.classList.remove('renaming');
+      const result = await sessionApi().renameSession?.(session.id, wanted);
+      if (!result || !result.ok) {
+        T1.toast((result && result.error) || 'That name was not saved.', 'warn');
+        restore(true);
+      }
+    };
+    input.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter') { event.preventDefault(); void finish(true); }
+      else if (event.key === 'Escape') { event.preventDefault(); void finish(false, true); }
     });
-  });
+    input.addEventListener('blur', () => { void finish(false); });
+  }
+
+  function openSessionMenu() {
+    dockTrigger = sessionPill;
+    renderSessionMenu();
+    // Shown before any other dock is closed. Closing first leaves one layout
+    // with no dock, the header widens for it, and the row of chips loses its
+    // scroll place (the current chip scrolls out of view) with no resize left
+    // for an observer to see.
+    if (!sessionMenu.open) sessionMenu.show();
+    closeOtherDocks(sessionMenu);
+    sessionPill.setAttribute('aria-expanded', 'true');
+    const list = $('session-menu-list');
+    const start = list.querySelector('.session-row.active [data-part="main"]') ||
+      list.querySelector('.session-row [data-part="main"]') ||
+      (!$('session-menu-new').disabled ? $('session-menu-new') : $('session-menu-close'));
+    start?.focus({ preventScroll: true });
+  }
+
+  // Every close asks first, in the app's own confirmation: it is the one
+  // action here that cannot be taken back. It names the shell and says what
+  // happens to this window afterwards.
+  let closeTarget = null;
+  let backToSessions = false;
+  function requestClose(id) {
+    const target = id || sessionViewNow().current?.id;
+    const session = sessionsNow().find((candidate) => candidate.id === target);
+    if (!session) return;
+    const view = sessionViewNow();
+    const current = view.state === 'live' && view.current?.id === session.id;
+    const others = sessionsNow().filter((candidate) => candidate.id !== session.id);
+    closeTarget = session.id;
+    $('close-confirm-title').textContent = `Close “${session.name}”?`;
+    $('close-confirm-text').textContent = 'This ends its shell. Anything still running in it stops. ' +
+      (!current ? 'You stay in the shell you are viewing.'
+        : others.length ? 'This window then moves to another shell.'
+          : 'It is the only session, so no shell will be open afterwards.');
+    backToSessions = sessionMenu.open;
+    dockTrigger = document.activeElement;
+    // Shown before the Sessions list is closed, so the dock's space never
+    // lapses in between (see openSessionMenu).
+    if (!closeConfirm.open) closeConfirm.show();
+    closeOtherDocks(closeConfirm);
+    $('close-confirm-cancel').focus();
+  }
+
+  function requestNewSession() {
+    const view = sessionViewNow();
+    const count = sessionsNow().length;
+    if (view.known && view.max && count >= view.max) {
+      // At the limit, plainly: say so, and open the list where every shell
+      // can be closed.
+      T1.toast(`All ${view.max} sessions are in use. Close one to start another.`, 'warn');
+      openSessionMenu();
+      return;
+    }
+    sessionApi().newSession?.();
+  }
+
+  sessionPill.addEventListener('click', openSessionMenu);
+  sessionMenu.addEventListener('close', () => sessionPill.setAttribute('aria-expanded', 'false'));
   $('session-menu-close').onclick = () => sessionMenu.close();
   $('session-menu-new').onclick = () => {
     sessionMenu.close();
-    window.__terminalOne?.newSession?.();
+    requestNewSession();
   };
-  window.__terminalOne?.setSessionSwitchCallback?.((id) => {
-    if (id === '__new__') window.__terminalOne.newSession?.();
-    else window.__terminalOne.switchSession?.(id);
-  });
   sessionMenu.addEventListener('click', (event) => { if (event.target === sessionMenu) sessionMenu.close(); });
 
   $('close-confirm-cancel').onclick = () => closeConfirm.close();
   $('close-confirm-close').onclick = () => {
-    const close = $('closeBtn');
-    close.dataset.confirmed = '1';
+    const id = closeTarget;
     closeConfirm.close();
-    drawer.close();
-    close.click();
+    if (id) void sessionApi().closeSession?.(id);
   };
   closeConfirm.addEventListener('click', (event) => { if (event.target === closeConfirm) closeConfirm.close(); });
-  for (const id of ['footerMeta', 'sessionInfo']) {
-    const el = $(id);
-    if (el) new MutationObserver(updateSessionPill).observe(el, { childList: true, subtree: true, characterData: true });
-  }
-  updateSessionPill();
+  closeConfirm.addEventListener('close', () => {
+    // Back to the list whether the shell was closed or kept: closing several
+    // should not mean reopening the list for each.
+    if (!backToSessions) return;
+    backToSessions = false;
+    openSessionMenu();
+  });
+
+  // The row (features/session-manager.mjs) asks for these two by name.
+  Object.assign(window.__terminalOne, { requestNewSession, requestClose });
+
+  // The title gives way last. When it is short by less than a couple of pixels
+  // (the rounding of flex layout) its text is clipped rather than given an
+  // ellipsis; an ellipsis means the title really had to shrink.
+  const titleText = header.querySelector('.terminal-title > span');
+  const settleTitle = () => {
+    if (!titleText) return;
+    titleText.classList.toggle('title-clip', titleText.scrollWidth - titleText.clientWidth < 2);
+  };
+  const settleTitleSoon = () => requestAnimationFrame(settleTitle);
+
+  const renderSessions = () => {
+    renderSessionPill();
+    if (sessionMenu.open) renderSessionMenu();
+    settleTitleSoon();
+  };
+  for (const name of ['t1:session-ready', 't1:sessions-change']) window.addEventListener(name, renderSessions);
+  window.addEventListener('resize', settleTitleSoon);
+  // A dock opening or closing changes the header's width without a resize event.
+  if (typeof ResizeObserver === 'function') new ResizeObserver(settleTitleSoon).observe(header);
+  renderSessions();
 
   const statusEl = $('status');
   if (statusEl) {
-    const updateReconnect = () => { reconnect.hidden = statusEl.classList.contains('connected'); };
+    // With no shell on purpose the connection itself is fine; there is
+    // nothing to reconnect.
+    const updateReconnect = () => {
+      reconnect.hidden = statusEl.classList.contains('connected') || statusEl.textContent.includes('No shell');
+    };
     new MutationObserver(updateReconnect).observe(statusEl, { attributes: true, attributeFilter: ['class'], childList: true, subtree: true });
     updateReconnect();
   }
@@ -1151,13 +1359,12 @@ export async function init(T1) {
   drawer.addEventListener('click', (event) => {
     const close = event.target.closest('#closeBtn');
     if (!close) return;
-    if (close.dataset.confirmed === '1') { delete close.dataset.confirmed; return; }
+    // "Close terminal" closes the shell this window is viewing. It goes
+    // through the same confirmation as a chip's close control, and nowhere
+    // else: a shell never ends without the person answering for it.
     event.preventDefault();
     event.stopPropagation();
-    drawer.close();
-    closeOtherDocks(closeConfirm);
-    if (!closeConfirm.open) closeConfirm.show();
-    $('close-confirm-cancel').focus();
+    requestClose();
   }, true);
   $('tool-filter').oninput = (event) => filterDrawer(event.target.value);
 
@@ -1171,8 +1378,10 @@ export async function init(T1) {
     if (!openPanel) return;
     // The terminal and browser keep their keys. If focus is in a live surface,
     // Escape belongs to that surface; the dock is closed with its own control.
+    // The rename field in the Sessions list works the same way: its Escape
+    // cancels the rename, and the next Escape closes the list.
     if (event.target instanceof Element &&
-        event.target.closest('.terminal-container, .browser-canvas')) return;
+        event.target.closest('.terminal-container, .browser-canvas, .session-row-input')) return;
     event.preventDefault();
     event.stopPropagation();
     const trigger = dockTrigger;
@@ -1296,8 +1505,6 @@ export async function init(T1) {
   // ── Terminal helper inputs, cursor, reduced motion, keybar ─────────────────
   const helperTextarea = document.querySelector('.xterm-helper-textarea');
   if (helperTextarea) helperTextarea.setAttribute('autocomplete', 'off');
-  const newSession = document.querySelector('.t1session-new');
-  if (newSession) newSession.setAttribute('aria-label', 'New terminal session');
 
   const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
   const applyTerminalMotion = () => {

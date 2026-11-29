@@ -174,6 +174,38 @@ const TOOLS = [
     cli: 'panes attach <file> [--pane <pane-id>] [--type MIME]',
     purpose: 'Upload a file to the workspace and optionally insert its path into a terminal pane.',
     needs: 'file path'
+  },
+  {
+    name: 'session.list',
+    cli: 'panes session list',
+    purpose: 'List the shells in the owner\'s terminal row: each one\'s id, name, folder, who started it, how many windows are viewing it, and which one the owner is viewing. A session is named by its name, its id, or the start of its id.',
+    needs: 'nothing',
+    returns: 'The sessions, the owner\'s current one, and the limit.'
+  },
+  {
+    name: 'session.create',
+    cli: 'panes session create [--name TEXT] [--cwd PATH] [--activate]',
+    purpose: 'Start a shell nobody is viewing yet. It appears in the owner\'s row and does not change which shell the owner is looking at unless you pass --activate. At most ten shells run at once; a refused create says so.',
+    needs: 'optional name, folder; optional --activate',
+    returns: 'The new session.'
+  },
+  {
+    name: 'session.rename',
+    cli: 'panes session rename <session> --name TEXT',
+    purpose: 'Give a shell a name the owner can read. Names are unique and at most 40 characters.',
+    needs: 'session, new name'
+  },
+  {
+    name: 'session.activate',
+    cli: 'panes session activate <session>',
+    purpose: 'Ask the owner\'s open Townmouse windows to show that shell. This moves the owner\'s view; use it only when they asked to see it.',
+    needs: 'session'
+  },
+  {
+    name: 'session.close',
+    cli: 'panes session close <session>',
+    purpose: 'End a shell and anything still running in it. It cannot be undone. A window that was viewing it moves to another shell.',
+    needs: 'session'
   }
 ];
 
@@ -197,6 +229,11 @@ const CAPABILITIES = [
     id: 'owner.page',
     granted: false,
     summary: 'Read or bootstrap the owner workspace token. An Authorization header is refused at the bootstrap routes.'
+  },
+  {
+    id: 'shell-sessions',
+    granted: true,
+    summary: 'List, start, name, show and close the shells in the owner\'s terminal row. A shell keeps running, with or without a viewer, until it is closed or the app stops; at most ten run at once.'
   },
   {
     id: 'workspace.limits',
@@ -225,6 +262,7 @@ function buildGuide(options = {}) {
   lines.push('');
   lines.push('## Ground rules');
   lines.push('- Never activate or switch the owner\'s visible tab unless they asked you to.');
+  lines.push('- A shell you start keeps running after you stop looking. Close the shells you start when the owner is done with them.');
   lines.push('- Prefer element refs from a fresh observation over coordinates.');
   lines.push('- A coordinate is only valid for the observation it came from; a stale one is refused.');
   lines.push('- Use a bounded wait instead of guessing that a page is ready after a pause.');

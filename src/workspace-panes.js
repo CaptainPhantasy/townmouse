@@ -1093,7 +1093,9 @@ function installWorkspacePanes(app, browserWorkspace, options = {}) {
     tabs.clear();
   }
 
-  return { closeAll, state };
+  // auth and route are shared with the shell-session API in server.js, so
+  // every workspace route has one definition of "who may call" and of errors.
+  return { closeAll, state, auth, route };
 }
 
 module.exports = { installWorkspacePanes };

@@ -76,20 +76,27 @@ async function waitHealth() {
 
 // ─── The workspace as an agent reaches it ───────────────────────────────────
 
-async function ownerToken() {
+// The owner's page signs in with its cookie and is handed two things: the
+// workspace token, which is the agents' key, and the page's own key for this
+// run of the server. `owner` stands for the page where only it may act.
+async function ownerSignIn() {
   const page = await fetch(`${BASE}/panes.html`, { headers: { Accept: 'text/html' } });
   const cookies = typeof page.headers.getSetCookie === 'function' ? page.headers.getSetCookie() : [page.headers.get('set-cookie')];
   const cookie = (cookies || []).filter(Boolean).find((value) => value.startsWith('townmouse_owner='));
   assert(cookie, 'the owner page did not set the owner cookie');
   const response = await fetch(`${BASE}/api/panes/bootstrap`, { headers: { Cookie: cookie.split(';')[0] } });
   assert(response.ok, `the owner bootstrap answered ${response.status}`);
-  return (await response.json()).token;
+  const payload = await response.json();
+  return { token: payload.token, owner: { owner: payload.ownerKey } };
 }
 
-async function api(token, method, apiPath, body) {
+// `credential` is the workspace token, or the owner's stand-in from ownerSignIn.
+async function api(credential, method, apiPath, body) {
+  const key = credential && credential.owner ? 'X-Townmouse-Owner' : 'X-Townmouse-Token';
+  const value = credential && credential.owner ? credential.owner : credential;
   const response = await fetch(`${BASE}/api/panes${apiPath}`, {
     method,
-    headers: { 'X-Townmouse-Token': token, ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
+    headers: { [key]: value, ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
     body: body === undefined ? undefined : JSON.stringify(body)
   });
   const text = await response.text();
@@ -99,9 +106,11 @@ async function api(token, method, apiPath, body) {
 
 // One tab with one terminal whose shell the server started. Every section
 // starts from this, so no section depends on what an earlier one left behind.
-async function freshWorkspace(token) {
+// The tabs are closed as the owner: a tab holding one of the owner's panes is
+// the owner's to close, not an agent's.
+async function freshWorkspace(token, owner) {
   const state = await api(token, 'GET', '/state');
-  for (const tab of state.tabs) await api(token, 'DELETE', `/tabs/${tab.id}`);
+  for (const tab of state.tabs) await api(owner, 'DELETE', `/tabs/${tab.id}`);
   const tab = await api(token, 'POST', '/tabs', {});
   const pane = await api(token, 'POST', `/tabs/${tab.id}/panes`, { kind: 'terminal' });
   return { tab, pane };
@@ -278,7 +287,7 @@ const framesDelivered = (page) => page.evaluate(() => new Promise((resolve) => {
       headless: true,
       args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage']
     });
-    const token = await ownerToken();
+    const { token, owner } = await ownerSignIn();
 
     await check('the health check says which version is running', async () => {
       const health = await (await fetch(`${BASE}/health`)).json();
@@ -286,7 +295,7 @@ const framesDelivered = (page) => page.evaluate(() => new Promise((resolve) => {
     });
 
     // ── Desktop: the browser pane ───────────────────────────────────────────
-    await freshWorkspace(token);
+    await freshWorkspace(token, owner);
     const page = await browser.newPage();
     const inputs = [];
     const scrollRequests = [];
@@ -471,7 +480,7 @@ const framesDelivered = (page) => page.evaluate(() => new Promise((resolve) => {
     await page.close();
 
     // ── Desktop: the keyboard ───────────────────────────────────────────────
-    await freshWorkspace(token);
+    await freshWorkspace(token, owner);
     const keys = await browser.newPage();
     const keyInputs = [];
     keys.on('request', (request) => {
@@ -579,7 +588,7 @@ const framesDelivered = (page) => page.evaluate(() => new Promise((resolve) => {
     await keys.close();
 
     // ── Desktop, frames delayed: the keyboard after Add browser pane ────────
-    await freshWorkspace(token);
+    await freshWorkspace(token, owner);
     await check('after Add browser pane the address box has the keyboard at once and keeps it, whatever the frames do', async () => {
       const late = await browser.newPage();
       // A late frame is what a hidden or busy window does to a next-frame step.
@@ -613,7 +622,7 @@ const framesDelivered = (page) => page.evaluate(() => new Promise((resolve) => {
     });
 
     // ── Tablet ──────────────────────────────────────────────────────────────
-    await freshWorkspace(token);
+    await freshWorkspace(token, owner);
     await check('the first row of a terminal shows the prompt, not a mark left by a shell that started wider than the pane', async () => {
       if (!ZSH) return notRun('zsh is not installed here, and the mark before the first prompt is zsh\'s');
       const tablet = await browser.newPage();
@@ -659,7 +668,7 @@ const framesDelivered = (page) => page.evaluate(() => new Promise((resolve) => {
     });
 
     // ── Phone ───────────────────────────────────────────────────────────────
-    await freshWorkspace(token);
+    await freshWorkspace(token, owner);
     const phone = await browser.newPage();
     await phone.setViewport({ width: 393, height: 852, deviceScaleFactor: 1, isMobile: true, hasTouch: true });
     const cdp = await phone.createCDPSession();

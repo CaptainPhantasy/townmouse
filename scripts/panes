@@ -93,7 +93,9 @@ function paneTarget(list, verb) {
 }
 
 // A shell session is named by its id, by the first 8 or more characters of
-// its id, or by its name when no other session has the same one.
+// its id, or by its name when no other session has the same one. Names are
+// looked up in the list the server shows this caller, which for an agent is
+// the shells agents started: one of the owner's comes back as not found.
 async function sessionTarget(reference, verb) {
   const wanted = String(reference || '').trim();
   if (!wanted) throw new Error(`${verb} requires a session: its name, its id, or the start of its id.`);
@@ -393,6 +395,9 @@ async function main() {
       return;
     }
     if (action === 'create') {
+      // createdBy is what older servers read to learn who was asking. A current
+      // server ignores it and decides from the key: the token makes this an
+      // agent's shell either way.
       print(await call('POST', '', {
         name: options.name,
         cwd: options.cwd,
@@ -492,7 +497,9 @@ async function main() {
   panes attach <file> [--pane <pane-id>] [--type MIME]
   panes active --tab <tab-id> [--pane <pane-id>]
 
-  Shell sessions (the shells in the owner's terminal row; <session> is a name, an id, or the start of an id):
+  Shell sessions (shells in the owner's terminal row). These commands reach the shells agents
+  started, which 'session list' shows; the owner's shells are only counted there, as ownerStarted.
+  <session> is a name, an id, or the start of an id from that list.
   panes session list
   panes session create [--name TEXT] [--cwd PATH] [--activate]
   panes session rename <session> --name TEXT
@@ -505,6 +512,8 @@ Who may do what: a pane you open is every agent's to use, and so is the Orchestr
 A pane the owner opened is Private until the owner gives View only (you can read it) or
 Allow control (you can read and drive it). 'panes state' says what you have on each pane
 under agentAccess. A password field takes your typing and never returns its value.
+A shell you start is any agent's to rename, show and close; a shell the owner started is the
+owner's, so you cannot rename, show or close it, and 'session list' only counts it.
 Environment: TOWNMOUSE_API, TOWNMOUSE_TOKEN, TOWNMOUSE_TAB_ID, TOWNMOUSE_PANE_ID.`);
     return;
   }

@@ -275,29 +275,41 @@ The shells in the owner's terminal row (`/`, the terminal screen) answer under
 "$TOWNMOUSE_PANES_CLI" session close <session>
 ```
 
-A `<session>` is its name, its full id, or the first eight or more characters
-of its id. A start of an id that matches more than one session is refused, and
-so is a name that does not exist; `session list` shows both.
+A shell belongs to whoever started it, as a pane does. These commands reach
+the shells agents started. A `<session>` is its name, its full id, or the
+first eight or more characters of its id, among the shells `session list`
+shows you. A start of an id that matches more than one of them is refused,
+and so is a name that is not among them: one of the owner's shells comes back
+as not found.
 
-`session list` returns every shell the owner can see in the row, in the row's
-order: its `id`, `name`, `command`, `cwd`, who started it (`createdBy`), when
-it was started and last viewed, how many windows are viewing it (`viewers`),
-whether it is the one the owner is viewing (`active`), and the limit (`max`).
-`activeSessionId` names the shell the owner looked at last.
+`session list` returns the shells agents started, in the owner's row order:
+its `id`, `name`, `command`, `cwd`, when it was started and last viewed, how
+many windows are viewing it (`viewers`), and whether it is the one the owner
+is viewing (`active`). Of the owner's own shells it says only how many there
+are: `ownerStarted`, beside the limit (`max`). `activeSessionId` names the
+shell the owner looked at last when that is one of yours; while the owner is
+looking at one of their own it is null, and so is `activation`.
 
-`session create` starts a shell nobody is viewing. It appears in the owner's
-row at once and does not change which shell the owner is looking at, unless
-`--activate` is passed. `--cwd` must be an existing directory; `--name` is at
-most 40 characters and unique. `session rename` gives a shell a name the owner
-can read. `session close` ends the shell and anything running in it; a window
-that was viewing it moves to another shell and says so. It cannot be undone.
+`session create` starts a shell nobody is viewing. The key that asks decides
+whose it is: an agent's key makes it an agent's shell, and `createdBy` in the
+request is ignored. It appears in the owner's row at once and does not change
+which shell the owner is looking at, unless `--activate` is passed. `--cwd`
+must be an existing directory; `--name` is at most 40 characters and no two
+shells share one. `session rename` gives one of your shells a name the owner
+can read. `session close` ends one of your shells and anything running in it;
+a window that was viewing it moves to another shell and says so. It cannot be
+undone. On a shell the owner started, renaming, showing and closing are the
+owner's alone: an agent is refused with 403 `OWNER_ONLY` and the shell is left
+as it was.
 
 `session activate` is the one action that moves the owner's view: every open
-Townmouse terminal window shows that shell. The ground rule applies: use it
-when the owner asked to see that shell.
+Townmouse terminal window shows that shell, when it is one of yours. The
+ground rule applies: use it when the owner asked to see that shell.
 
 A shell keeps running after you stop looking at it, until it is closed or the
-app stops, and at most ten run at once (a refused `create` says so). Close the
+app stops, and at most ten run at once. When you hold a shell you may close, a
+refused `create` says to close one first. When you hold none, it says that
+every session is in use and how many of them the owner started. Close the
 shells you start.
 
 ## Wire facts
@@ -353,12 +365,16 @@ shells you start.
   an agent's pane is still the agent's after a restart, while one of the
   owner's comes back Private.
 - Shell sessions: `GET /api/sessions` returns `{ epoch, sessions, activeSessionId,
-  max, activation }`. `POST /api/sessions` takes `{ name?, cwd?, createdBy?,
-  activate? }` and answers 200 with the session, 409 at the cap or for a name
-  in use, 400 for a name or folder that cannot be used.
+  max, activation }` to the owner. An agent gets the same shape holding only
+  the shells agents started, plus `ownerStarted`, the count of the owner's.
+  `POST /api/sessions` takes `{ name?, cwd?, activate? }` and answers 200 with
+  the session, 409 `SESSION_LIMIT` at the cap or `NAME_IN_USE` for a name in
+  use, 400 for a name or folder that cannot be used. Who started it is read
+  from the key; `createdBy` in the body is ignored.
   `PATCH /api/sessions/<id>` takes `{ name }`. `POST /api/sessions/<id>/activate`
   answers `{ activated, windows }`. `DELETE /api/sessions/<id>` answers
-  `{ closed, ...state }`. An unknown session is 404. `epoch` is minted per app
+  `{ closed, ...state }`. For an agent, those three on a shell the owner
+  started are 403 `OWNER_ONLY`. An unknown session is 404 `SESSION_NOT_FOUND`. `epoch` is minted per app
   run; a different one means the app was restarted. The owner's page drives the
   same actions over its own WebSocket and is sent the list on every change, so
   the row, the list and this API are one list. `GET /health` counts the same

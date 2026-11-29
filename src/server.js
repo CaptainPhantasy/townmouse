@@ -224,16 +224,31 @@ function serializeSession(s) {
   };
 }
 
-/** Everything a client needs to draw the row. `activation` is an agent's explicit request. */
-function sessionState() {
-  const current = activation && Date.now() - activation.at <= ACTIVATION_TTL_MS ? activation : null;
-  return {
+/**
+ * Everything a client needs to draw the row. Who is asking decides how much
+ * of it they see, as with panes. The owner's page sees every shell. An agent
+ * sees the shells agents started, in row order, and of the owner's shells only
+ * how many there are (`ownerStarted`): no id, name or folder. `activeSessionId`
+ * and `activation` refer to a shell the caller may see, or are null.
+ * `activation` is an explicit request to show a shell, while it is still fresh.
+ * @param {'owner'|'agent'} viewer
+ */
+function sessionState(viewer = 'owner') {
+  const all = listedSessions();
+  const shown = viewer === 'agent' ? all.filter((s) => s.createdBy === 'agent') : all;
+  const seen = new Set(shown.map((s) => s.id));
+  const state = {
     epoch: SESSION_EPOCH,
-    sessions: listedSessions().map(serializeSession),
-    activeSessionId: activeSessionId && activeSessions.has(activeSessionId) ? activeSessionId : null,
-    max: MAX_CONCURRENT_SESSIONS,
-    activation: current ? { seq: current.seq, id: current.id, at: current.at } : null
+    sessions: shown.map(serializeSession),
+    activeSessionId: activeSessionId && seen.has(activeSessionId) ? activeSessionId : null,
+    max: MAX_CONCURRENT_SESSIONS
   };
+  if (viewer === 'agent') state.ownerStarted = all.length - shown.length;
+  const current = activation && Date.now() - activation.at <= ACTIVATION_TTL_MS && seen.has(activation.id)
+    ? activation
+    : null;
+  state.activation = current ? { seq: current.seq, id: current.id, at: current.at } : null;
+  return state;
 }
 
 /** Tell every attached page what exists now. `except` just received its own copy. */
@@ -1271,79 +1286,108 @@ app.put('/api/voice/settings', (req, res) => {
   res.json({ ...checked.value, resolved: resolveVoiceCommand(checked.value.command) });
 });
 // ── Shell sessions for agents ────────────────────────────────────────────────
-// Same token, error shapes and status codes as /api/panes. The person's page
-// drives the same actions over its own WebSocket; this is the agent's door.
+// Same token, caller and error shapes as /api/panes. `auth` has already read
+// who is asking from the key: 'owner' is the person's page with its own key,
+// 'agent' is anything holding the workspace token. The person's page drives
+// the same actions over its own WebSocket; this is the agent's door.
 const sessionAuth = paneWorkspace.auth;
 const sessionRoute = paneWorkspace.route;
+// The owner is the owner's page; anything else is an agent.
+const sessionViewer = (req) => (req.caller === 'owner' ? 'owner' : 'agent');
+const refuse = (status, code, message, extra = {}) => {
+  throw Object.assign(new Error(message), { status, body: { error: message, code, ...extra } });
+};
 function liveSession(id) {
   const session = activeSessions.get(String(id || ''));
-  if (!session || !session.listed) throw Object.assign(new Error('Session not found.'), { status: 404 });
+  if (!session || !session.listed) refuse(404, 'SESSION_NOT_FOUND', 'Session not found.');
   return session;
+}
+// A shell belongs to whoever started it, as a pane does. Renaming, showing
+// and ending a shell the owner started are the owner's alone, whatever an
+// agent has been given; on a shell an agent started, any agent may.
+function requireSessionOwner(session, caller, verb) {
+  if (caller === 'owner' || session.createdBy === 'agent') return;
+  refuse(403, 'OWNER_ONLY', `The owner started this shell, so only the owner can ${verb} it.`);
 }
 function checkedName(value, exceptId) {
   const checked = validSessionName(value);
-  if (!checked.ok) throw Object.assign(new Error(`name cannot be used: ${checked.error}.`), { status: 400 });
+  if (!checked.ok) refuse(400, 'INVALID_NAME', `name cannot be used: ${checked.error}.`);
   if (nameInUse(checked.value, exceptId)) {
-    throw Object.assign(new Error(`Another session is already named “${checked.value}”.`), { status: 409 });
+    refuse(409, 'NAME_IN_USE', `Another session is already named “${checked.value}”.`);
   }
   return checked.value;
 }
 
-// The shells that exist right now, in row order, with the session the person
-// is viewing and the cap.
+// The shells that exist right now, in row order, as the caller may see them.
 app.get('/api/sessions', sessionAuth, sessionRoute(async (req, res) => {
-  res.json(sessionState());
+  res.json(sessionState(sessionViewer(req)));
 }));
 
 // Start a shell nobody is viewing yet. It appears in the person's row and
-// does not change which session the person is looking at, unless `activate`
-// is asked for.
+// does not change which shell the person is looking at, unless `activate` is
+// asked for.
 app.post('/api/sessions', sessionAuth, sessionRoute(async (req, res) => {
   const body = req.body || {};
+  // The key that asks decides whose shell it is. createdBy in the body is
+  // ignored, as it is for panes: it was how a client described itself, and
+  // trusting it let an agent label a shell as the owner's.
+  const createdBy = sessionViewer(req) === 'owner' ? 'human' : 'agent';
   if (countRealShells() >= MAX_CONCURRENT_SESSIONS) {
-    throw Object.assign(new Error('Close a session before opening another.'), { status: 409 });
+    // An agent that holds no shell it may close cannot make room itself, and
+    // must be told why rather than be sent looking for something to close.
+    if (createdBy === 'agent' && !listedSessions().some((s) => s.createdBy === 'agent')) {
+      const ownerStarted = listedSessions().length;
+      refuse(409, 'SESSION_LIMIT',
+        `All ${MAX_CONCURRENT_SESSIONS} sessions are in use and the owner started all ${ownerStarted} of them, so there is none an agent may close. Ask the owner to close one.`,
+        { max: MAX_CONCURRENT_SESSIONS, ownerStarted });
+    }
+    refuse(409, 'SESSION_LIMIT', 'Close a session before opening another.', { max: MAX_CONCURRENT_SESSIONS });
   }
   const name = body.name === undefined || body.name === null || body.name === '' ? '' : checkedName(body.name);
   let cwd;
   if (body.cwd !== undefined && body.cwd !== null && body.cwd !== '') {
     cwd = String(body.cwd);
     let stat = null;
-    try { stat = fs.statSync(cwd); } catch (_) { /* reported below */ }
-    if (!stat || !stat.isDirectory()) throw Object.assign(new Error('cwd must be an existing directory.'), { status: 400 });
+    try { stat = fs.statSync(cwd); } catch (_) { /* refused below */ }
+    if (!stat || !stat.isDirectory()) refuse(400, 'INVALID_CWD', 'cwd must be an existing directory.');
   }
   const session = createSession({
     cwd, name,
-    createdBy: body.createdBy === 'agent' ? 'agent' : 'human',
+    createdBy,
     activate: body.activate === true
   });
   res.json(serializeSession(session));
 }));
 
-// Give a session a name the person can read. Names are unique.
+// Give a shell a name the person can read. Names are unique.
 app.patch('/api/sessions/:id', sessionAuth, sessionRoute(async (req, res) => {
   const session = liveSession(req.params.id);
+  requireSessionOwner(session, req.caller, 'rename');
   session.name = checkedName((req.body || {}).name, session.id);
-  info(session.id, 'Session renamed', { name: session.name, by: 'agent' });
+  info(session.id, 'Session renamed', { name: session.name, by: sessionViewer(req) });
   broadcastSessions();
   res.json(serializeSession(session));
 }));
 
-// The one agent action that moves the person's view: every open terminal page
-// shows this session. Use it only when the person asked to see that session.
+// The one action that moves the person's view: every open terminal page shows
+// this shell. An agent uses it only when the person asked to see that shell.
 app.post('/api/sessions/:id/activate', sessionAuth, sessionRoute(async (req, res) => {
   const session = liveSession(req.params.id);
+  requireSessionOwner(session, req.caller, 'show');
   activateSession(session);
   const windows = broadcastSessions();
-  info(session.id, 'Session activated by agent', { windows });
+  info(session.id, 'Session activated', { by: sessionViewer(req), windows });
   res.json({ activated: windows > 0, windows, session: serializeSession(session) });
 }));
 
-// End a session and its shell. A page that was viewing it moves to another one.
+// End a shell and its shell process. A page that was viewing it moves to
+// another one. It cannot be taken back.
 app.delete('/api/sessions/:id', sessionAuth, sessionRoute(async (req, res) => {
   const session = liveSession(req.params.id);
+  requireSessionOwner(session, req.caller, 'close');
   session.userClosed = true;
   cleanupSession(session, 'closed');
-  res.json({ closed: true, ...sessionState() });
+  res.json({ closed: true, ...sessionState(sessionViewer(req)) });
 }));
 
 // ─── HTTP + WebSocket server ────────────────────────────────────────────────

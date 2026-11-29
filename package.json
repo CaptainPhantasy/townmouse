@@ -40,7 +40,7 @@
     "test:ui": "scripts/node-runtime.sh exec tests/ui-surfaces.test.cjs && scripts/node-runtime.sh exec tests/owner-recovery.test.cjs && scripts/node-runtime.sh exec tests/pane-stability.test.cjs",
     "postinstall": "sh scripts/prepare-native.sh",
     "test:security": "node --test tests/request-boundary.test.js tests/request-boundary-integration.test.js",
-    "test:panes": "node tests/panes-api.test.cjs && node tests/panes-persistence.test.cjs && node tests/password-results.test.cjs && node tests/resume-width.test.cjs && node tests/attachments-ui.test.cjs && node tests/idle-wake.test.cjs && node tests/multi-window.test.cjs",
+    "test:panes": "node tests/panes-api.test.cjs && node tests/panes-persistence.test.cjs && node tests/pane-access.test.cjs && node tests/pane-access-ui.test.cjs && node tests/password-results.test.cjs && node tests/resume-width.test.cjs && node tests/attachments-ui.test.cjs && node tests/idle-wake.test.cjs && node tests/multi-window.test.cjs",
     "test:agent-control": "scripts/node-runtime.sh exec tests/agent-control.test.cjs",
     "test:voice-routing": "node tests/voice-routing.test.cjs",
     "test:maximize": "node tests/panes-maximize.test.cjs",

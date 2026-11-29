@@ -992,7 +992,7 @@ function installBrowserWorkspace(app) {
     });
   }
 
-  async function waitTab(id, conditions = {}) {
+  async function waitTab(id, conditions = {}, options = {}) {
     const s = sessions.get(id);
     if (!s) deny('Browser pane no longer exists.', 404);
     const timeout = Math.max(100, Math.min(120000, Number(conditions.timeout) || 30000));
@@ -1052,6 +1052,20 @@ function installBrowserWorkspace(app) {
     };
     let outcome = null;
     for (;;) {
+      // A caller that lost the right to read this page while waiting is told
+      // so by the caller's own check rather than left waiting for an answer.
+      if (typeof options.interrupted === 'function' && options.interrupted()) {
+        return {
+          ok: false,
+          status: STATUS.unconfirmed,
+          matched: false,
+          reason: 'interrupted',
+          elapsedMs: Date.now() - started,
+          url: s.page.url(),
+          title: s.title || '',
+          observationId: s.lastObservationId || null
+        };
+      }
       outcome = await check().catch(() => null);
       if (outcome) break;
       if (Date.now() - started >= timeout) break;
@@ -1102,6 +1116,14 @@ function installBrowserWorkspace(app) {
   }
 
   function getTab(id) { return sessions.get(id) || null; }
+
+  // A pane workspace browser keeps its record in step with the pane's grant,
+  // so what a snapshot says about a session is what the pane's routes enforce.
+  function grantTab(id, permission) {
+    const s = sessions.get(id);
+    if (s && ['private', 'view', 'control'].includes(permission)) s.permission = permission;
+    return s ? s.permission : null;
+  }
 
   async function setViewportTab(id, width, height, options = {}) {
     const s = sessions.get(id);
@@ -1272,6 +1294,7 @@ function installBrowserWorkspace(app) {
     sizing: sizingTab,
     close: closeTabInternal,
     get: getTab,
+    grant: grantTab,
     setViewport: setViewportTab,
     respondDialog,
     describe,

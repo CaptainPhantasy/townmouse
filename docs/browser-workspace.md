@@ -42,7 +42,8 @@ TOWNMOUSE_PANES_CLI=<repo>/scripts/panes
 
 So it can create tabs, add panes, open URLs, run commands, read output, and send
 input natively. No connection code is copied between the browser and the
-terminal. The pane limits are 24 tabs, four panes per tab, 24 terminal panes, and
+terminal. A pane the owner opened is Private to it until the owner gives View
+only or Allow control; see "Whose pane is whose" in [panes.md](panes.md). The pane limits are 24 tabs, four panes per tab, 24 terminal panes, and
 32 browser contexts. The full command list is in [panes.md](panes.md).
 
 ## Layouts

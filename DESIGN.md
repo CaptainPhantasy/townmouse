@@ -69,6 +69,8 @@ This follows the Chrome split-view model — live tabs sharing one surface with 
 
 The pane workspace is the same product, not a second identity. It uses the graphite family (`#0a0d12` / `#11161d`) and the one Townmouse blue as `--accent` (#8ab4ff, the dark-surface step of `#175cbb`). The old mint-on-green palette is retired.
 
+Recorded 2026-11-29, after using the workspace as a person. A browser pane keeps one size whether it is active or not; on a phone it is taller than a stacked pane by exactly its two rows, so the page keeps the height it had. The keyboard stays where the person put it: a rebuild of the panes never moves it, and an open sheet owns it until the person closes it. The sheets stay non-modal, as the docked panels do. The running version is a quiet muted line under the title of Menu and of Settings, in the part that never scrolls.
+
 ## Surface protection (Or: A Menu May Never Cover a Live Face)
 
 Recorded 2026-11-18. This is a hard invariant, not a preference: **no menu, sheet, dialog, toast, or panel may paint over a live terminal or browser surface.** Chrome either docks and reflows the surface, or replaces it as a first-class mode with an explicit way back. Scope of this pass: the workspace chrome and pane surfaces listed below. The inherited command palette, shortcut help, search, recent-commands popover, and session-lock overlays are not yet ported and remain known exceptions.

@@ -193,6 +193,10 @@ function installWorkspacePanes(app, browserWorkspace, options = {}) {
     pane.exitCode = null;
     pane.exitSignal = null;
     pane.startedAt = Date.now();
+    // The widest the shell has been. What it printed was laid out for that many
+    // columns, and a viewer that is narrower must be told, so it can show the
+    // output at that width first (see the terminal mounting in public/panes.mjs).
+    pane.maxCols = Math.max(pane.maxCols || 0, pane.cols);
     const child = pty.spawn(shell, ['-l'], {
       name: 'xterm-256color', cols: pane.cols, rows: pane.rows,
       cwd: pane.cwd, env
@@ -233,7 +237,7 @@ function installWorkspacePanes(app, browserWorkspace, options = {}) {
       createdBy: opts.createdBy === 'agent' ? 'agent' : 'human',
       cwd: opts.cwd || null,
       buffer: '', bufferStart: 0, totalOffset: 0, streams: new Set(),
-      cols: clampCols(opts.cols), rows: clampRows(opts.rows), exited: false,
+      cols: clampCols(opts.cols), rows: clampRows(opts.rows), maxCols: 0, exited: false,
       exitCode: null, exitSignal: null, lastOutputAt: Date.now(), createdAt: Date.now(),
       startedAt: null, exitedAt: null, jobs: [], liveJobs: 0,
       agentState: null, agentMessage: '', agentStateAt: null
@@ -365,6 +369,8 @@ function installWorkspacePanes(app, browserWorkspace, options = {}) {
       sizing: pane.kind === 'browser' ? pane.sizing : undefined,
       cwd: pane.kind === 'terminal' ? pane.cwd : undefined,
       cols: pane.cols, rows: pane.rows,
+      // The widest the shell has been; its output was laid out for at most this.
+      maxCols: pane.kind === 'terminal' ? Math.max(pane.maxCols || 0, pane.cols) : undefined,
       // Kept flat for existing callers; the three meanings are also exposed
       // separately below so they cannot be confused with one another.
       status: programStatus,
@@ -999,8 +1005,14 @@ function installWorkspacePanes(app, browserWorkspace, options = {}) {
       res.json({ cols: pane.cols, rows: pane.rows });
       return;
     }
+    // Let output the shell wrote before this request be read first, so that the
+    // point named below is exact. A viewer shows what came before that point at
+    // the width the shell had (see public/panes.mjs, a terminal that opened at
+    // the shell's width), and is fitted to its pane afterwards.
+    await new Promise((resolve) => setImmediate(resolve));
+    pane.maxCols = Math.max(pane.maxCols || 0, pane.cols);
     pane.pty.resize(pane.cols, pane.rows);
-    res.json({ cols: pane.cols, rows: pane.rows });
+    res.json({ cols: pane.cols, rows: pane.rows, offset: pane.totalOffset });
   }));
   app.get('/api/panes/panes/:id/text', auth, route(async (req, res) => {
     const pane = panes.get(req.params.id);

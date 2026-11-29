@@ -108,6 +108,11 @@ townmouse --port 12000 --no-open
 prints the URL, and opens a browser unless `--no-open` is passed; `--help` and
 `--version` do what they say.
 
+A running copy says which version it is by itself: on the line under the Menu
+title in the pane workspace, on the line under the Settings title in the
+terminal workspace, and in the window title. `GET /health` returns it as
+`version`.
+
 The first run creates `~/.townmouse` (mode 0700) holding the workspace token
 (mode 0600) and the attachment tree. Back that directory up before upgrades; it
 is the part that is yours.

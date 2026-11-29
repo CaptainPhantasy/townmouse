@@ -10,6 +10,7 @@ const { resolveShell } = require('./shell-resolve');
 const { replayTranscript } = require('./replay-text');
 const { buildGuide } = require('./agent-guide');
 const { createPatternMatcher } = require('./safe-regex');
+const { ownerPageRefusal } = require('./owner-page');
 
 const MAX_PANES_PER_TAB = 4;
 const MAX_TABS = 24;
@@ -820,11 +821,11 @@ function installWorkspacePanes(app, browserWorkspace, options = {}) {
     };
   }
 
+  // The owner's key leaves only with the owner's page. The proof and its
+  // refusals are shared with the single-browser workspace's bootstrap.
   app.get('/api/panes/bootstrap', route(async (req, res) => {
-    if (req.get('Authorization')) throw Object.assign(new Error('Agent tokens cannot bootstrap the owner workspace.'), { status: 403 });
-    if (!req.isOwner) throw Object.assign(new Error('Owner page required.'), { status: 403 });
-    const site = req.get('Sec-Fetch-Site');
-    if (site && site !== 'same-origin' && site !== 'none') throw Object.assign(new Error('Owner page required.'), { status: 403 });
+    const refused = ownerPageRefusal(req);
+    if (refused) throw Object.assign(new Error(refused.body.error), { status: refused.status, body: refused.body });
     await ensureInitial();
     // ownerKey is the page's own key for this server run. The page sends it
     // from here on; it never needs the agents' token.

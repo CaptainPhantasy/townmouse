@@ -149,6 +149,14 @@ minutes. Asking for a level the owner has already given is answered
 To show the owner one of your own panes, report it with `pane status` and bring
 that pane forward with `panes active --tab <tab-id> --pane <pane-id>`.
 
+The owner's key is never handed to you. It goes only to the owner's page,
+opened in a browser, and only to that page's own request; a program making
+ordinary requests is refused and told the steps above. These levels hold
+against an agent's own key: the `panes` command, and the token in a pane's
+environment. They do not hold against a program on the same Mac that presents
+itself as the owner's page, by sending a browser's navigation details on
+purpose. That is what the next stage, agents separated from the owner, is for.
+
 No password field's value ever reaches you. A catalog, the result of a click or
 of typing, and the report of the focused element all return `null` with
 `redacted: true` for one, on the pane workspace and on the single-browser
@@ -287,10 +295,17 @@ send it, and a current server reaches the same answer from the key.
 - State includes an `epoch` minted per server boot and `restored`. After a
   restart the client keeps tabs, pane kinds, titles, cwd, and browser URLs but
   warns that terminal scrollback and running jobs are gone.
-- Owner bootstrap (`GET /api/panes/bootstrap`) requires the HttpOnly owner
-  cookie minted on page navigation. A pane token receives 403 there; the token
-  is accepted by the pane API and by attachment uploads. The bootstrap hands the
-  page its key (`ownerKey`), which lives for one server run and is never
+- Owner bootstrap (`GET /api/panes/bootstrap`) answers only the owner's page.
+  It takes the HttpOnly owner cookie, which is minted only when an owner page
+  is reached by a navigation (`Sec-Fetch-Mode: navigate`, which a browser sets
+  and a plain HTTP client does not), and requires the mark of the page's own
+  request (`Sec-Fetch-Site: same-origin`; an absent value is refused). Anything
+  else is a 403 with a code: `OWNER_PAGE_REQUIRED`, `NOT_FROM_OWNER_PAGE` or
+  `AGENT_TOKEN`, each with a message that names what an agent does instead. A
+  pane token receives 403 there; the token is accepted by the pane API and by
+  attachment uploads. The single-browser workspace's bootstrap
+  (`GET /api/browser/bootstrap`) is guarded the same way. The bootstrap hands
+  the page its key (`ownerKey`), which lives for one server run and is never
   written to disk. When the server restarts the page's key stops working; the
   page sees `UNKNOWN_KEY`, renews its key through the cookie, and reloads once
   if the cookie has gone too.

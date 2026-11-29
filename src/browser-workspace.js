@@ -3,6 +3,7 @@ const crypto = require('crypto');
 const puppeteer = require('puppeteer');
 const dom = require('./browser-dom');
 const { resolveChrome, missingBrowserMessage } = require('./chrome-resolve');
+const { ownerPageRefusal } = require('./owner-page');
 
 // How many past observations a session keeps. Enough for an agent to compare a
 // few steps back; bounded so a long session cannot grow without limit.
@@ -1143,11 +1144,11 @@ function installBrowserWorkspace(app) {
 
   // ── Routes ────────────────────────────────────────────────────────────────
 
+  // The single-browser workspace's owner key is guarded exactly like the pane
+  // workspace's: the same proof, the same refusals, in one place.
   app.get('/api/browser/bootstrap', route(async (req, res) => {
-    if (req.get('Authorization')) deny('Agent tokens cannot manage workspace permissions.');
-    if (!req.isOwner) deny('Owner page required.');
-    const site = req.get('Sec-Fetch-Site');
-    if (site && site !== 'same-origin' && site !== 'none') deny('Owner page required.');
+    const refused = ownerPageRefusal(req);
+    if (refused) deny(refused.body.error, refused.status, refused.body);
     res.json({ key: humanKey });
   }));
 

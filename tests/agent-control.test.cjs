@@ -16,6 +16,7 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const { spawn, execFileSync } = require('child_process');
+const { ownerCookie: mintOwnerCookie, pageHeaders } = require('./helpers/owner-page.cjs');
 const os = require('os');
 
 const ROOT = path.resolve(__dirname, '..');
@@ -74,20 +75,14 @@ async function json(route, method = 'GET', body) {
 }
 
 let ownerCookie = '';
+// Opened once, as a browser opens it; the server runs once for this file.
 async function getOwnerCookie() {
-  if (ownerCookie) return ownerCookie;
-  const page = await fetch(`${BASE}/panes.html`, { headers: { Accept: 'text/html' } });
-  const cookies = typeof page.headers.getSetCookie === 'function'
-    ? page.headers.getSetCookie()
-    : [page.headers.get('set-cookie')];
-  const line = (cookies || []).filter(Boolean).find((value) => value.startsWith('townmouse_owner='));
-  if (!line) throw new Error('owner page did not set the owner cookie');
-  ownerCookie = line.split(';')[0];
+  if (!ownerCookie) ownerCookie = await mintOwnerCookie(BASE);
   return ownerCookie;
 }
 
 async function ownerJson(route) {
-  const response = await fetch(BASE + route, { headers: { Cookie: await getOwnerCookie() } });
+  const response = await fetch(BASE + route, { headers: pageHeaders(await getOwnerCookie()) });
   const data = await response.json().catch(() => null);
   if (!response.ok) fail(`owner GET ${route} failed`, data);
   return data;

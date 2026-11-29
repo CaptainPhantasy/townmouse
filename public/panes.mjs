@@ -2750,15 +2750,21 @@ function startStatePolling() {
 }
 
 // The bootstrap route answers only a page that arrived by a real navigation
-// (it carries the owner cookie), and hands the page its key for this server
-// run along with the workspace.
+// (it carries the owner cookie) and asks as a page asks, and hands the page
+// its key for this server run along with the workspace.
 let lastBootstrapError = '';
+// When the server keeps the owner's key from this page, its reason is written
+// for an agent that has wandered here. A person is told what to do instead.
+const OWNER_PAGE_CODES = new Set(['OWNER_PAGE_REQUIRED', 'NOT_FROM_OWNER_PAGE', 'AGENT_TOKEN']);
+const OWNER_PAGE_MESSAGE = 'This page could not show the server that it was opened by you, so it was not given the owner\'s key. Reload the page. If this keeps happening, the browser is too old to identify its own requests: use Chrome 76 or later, Safari 16.4 or later, or Firefox 90 or later.';
 async function fetchBootstrap() {
   try {
     const response = await fetch(`${API_ROOT}/bootstrap`, { cache: 'no-store' });
     const payload = await response.json().catch(() => null);
     if (!response.ok) {
-      lastBootstrapError = (payload && payload.error) || `Workspace bootstrap failed (${response.status}).`;
+      lastBootstrapError = (payload && OWNER_PAGE_CODES.has(payload.code))
+        ? OWNER_PAGE_MESSAGE
+        : (payload && payload.error) || `Workspace bootstrap failed (${response.status}).`;
       return null;
     }
     return payload && payload.ownerKey && payload.state ? payload : null;

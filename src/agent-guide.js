@@ -85,6 +85,13 @@ const TOOLS = [
     needs: 'pane id, state'
   },
   {
+    name: 'pane.request',
+    cli: 'panes pane request <pane-id> --level view|control [--message TEXT] [--timeout MS] [--no-wait]',
+    purpose: 'Ask the owner for access to one of the owner\'s panes. The ask appears on that pane, with your message, and the command waits for the answer. Use it when a refusal says the pane is Private or View only.',
+    needs: 'pane id, and the level you need',
+    returns: 'granted, declined, withdrawn, or still waiting when the timeout passes'
+  },
+  {
     name: 'browser.observe',
     cli: 'panes pane browser observe <pane-id> [--elements] [--max N]',
     purpose: 'Take a fresh screenshot with an observation label, and optionally a catalog of the controls on the page.',
@@ -174,6 +181,38 @@ const TOOLS = [
     cli: 'panes attach <file> [--pane <pane-id>] [--type MIME]',
     purpose: 'Upload a file to the workspace and optionally insert its path into a terminal pane.',
     needs: 'file path'
+  },
+  {
+    name: 'session.list',
+    cli: 'panes session list',
+    purpose: 'List the shells agents started, as they stand in the owner\'s terminal row: each one\'s id, name, folder, how many windows are viewing it, and whether the owner is viewing it. The owner\'s own shells are not listed; ownerStarted says how many there are, and max is the limit. A session is named by its name, its id, or the start of its id.',
+    needs: 'nothing',
+    returns: 'The agent-started sessions, ownerStarted, the limit, and which session the owner is viewing when it is one of them.'
+  },
+  {
+    name: 'session.create',
+    cli: 'panes session create [--name TEXT] [--cwd PATH] [--activate]',
+    purpose: 'Start a shell nobody is viewing yet. It is an agent\'s shell from the moment it starts, whatever the request says. It appears in the owner\'s row and does not change which shell the owner is looking at unless you pass --activate. At most ten shells run at once; a refused create says so, and says when none of them is one an agent may close.',
+    needs: 'optional name, folder; optional --activate',
+    returns: 'The new session.'
+  },
+  {
+    name: 'session.rename',
+    cli: 'panes session rename <session> --name TEXT',
+    purpose: 'Give a shell an agent started a name the owner can read. On a shell the owner started it is refused with OWNER_ONLY. Names are unique and at most 40 characters.',
+    needs: 'one of the agent-started sessions, new name'
+  },
+  {
+    name: 'session.activate',
+    cli: 'panes session activate <session>',
+    purpose: 'Ask the owner\'s open Townmouse windows to show a shell an agent started. This moves the owner\'s view; use it only when they asked to see it. On a shell the owner started it is refused with OWNER_ONLY.',
+    needs: 'one of the agent-started sessions'
+  },
+  {
+    name: 'session.close',
+    cli: 'panes session close <session>',
+    purpose: 'End a shell an agent started, and anything still running in it. It cannot be undone. A window that was viewing it moves to another shell and says so. On a shell the owner started it is refused with OWNER_ONLY.',
+    needs: 'one of the agent-started sessions'
   }
 ];
 
@@ -181,22 +220,47 @@ const CAPABILITIES = [
   {
     id: 'workspace',
     granted: true,
-    summary: 'Create, read, and close workspace tabs and panes through the scoped pane token you already hold.'
+    summary: 'Use the workspace through the scoped pane token you already hold: create tabs, and open panes of your own. A pane an agent opened is every agent\'s to read and drive, including the Orchestrator pane.'
+  },
+  {
+    id: 'owner.panes',
+    granted: false,
+    summary: 'See, read or drive a pane the owner opened. Each is Private until the owner gives View only (read) or Allow control (read and drive); a Private pane appears in state as an empty shape. Every pane\'s state says what you have on it under agentAccess, and a refusal names the level and the pane.request command to ask for more.'
+  },
+  {
+    id: 'owner.surface',
+    granted: false,
+    summary: 'Close, resize, move or bring forward one of the owner\'s panes, or close a tab that holds one. These are the owner\'s whatever you were given on the pane.'
   },
   {
     id: 'browser.control',
     granted: true,
-    summary: 'Drive browser panes you create or that the owner has shared with control permission.'
+    summary: 'Drive browser panes you create or that the owner has given Allow control on.'
   },
   {
     id: 'browser.sharing',
     granted: false,
-    summary: 'Change a browser\'s sharing permission or reveal its access token. Only the owner page can do this; an agent token is refused.'
+    summary: 'Change a pane\'s agent access, or answer an ask. Only the owner page can do this; an agent token is refused.'
+  },
+  {
+    id: 'page.passwords',
+    granted: false,
+    summary: 'Read a password field\'s value. A catalog, an action\'s result and its focused-element report all return null with redacted: true for one, and it cannot be waited on. Typing into the field still works.'
   },
   {
     id: 'owner.page',
     granted: false,
     summary: 'Read or bootstrap the owner workspace token. An Authorization header is refused at the bootstrap routes.'
+  },
+  {
+    id: 'shell-sessions',
+    granted: true,
+    summary: 'Start shells in the owner\'s terminal row, and list, name, show and close the shells agents started. A shell keeps running, with or without a viewer, until it is closed or the app stops; at most ten run at once.'
+  },
+  {
+    id: 'owner.shells',
+    granted: false,
+    summary: 'Rename, show or close a shell the owner started, or see the owner\'s shells. session list holds the shells agents started and counts the rest as ownerStarted; a rename, show or close of one of the owner\'s is refused with OWNER_ONLY.'
   },
   {
     id: 'workspace.limits',
@@ -225,6 +289,11 @@ function buildGuide(options = {}) {
   lines.push('');
   lines.push('## Ground rules');
   lines.push('- Never activate or switch the owner\'s visible tab unless they asked you to.');
+  lines.push('- A pane the owner opened is the owner\'s. `panes state` says what you have on every pane (agentAccess); when it is not enough, ask with pane.request instead of working around it.');
+  lines.push('- To show the owner one of your own panes, report it with pane status and bring that pane forward with panes active.');
+  lines.push('- A password field takes your typing and never gives a value back. Do not look for one; wait on a selector or on page text.');
+  lines.push('- A shell you start keeps running after you stop looking. Close the shells you start when the owner is done with them.');
+  lines.push('- A shell the owner started is the owner\'s: an agent cannot rename, show or close it, whatever else it has been given.');
   lines.push('- Prefer element refs from a fresh observation over coordinates.');
   lines.push('- A coordinate is only valid for the observation it came from; a stale one is refused.');
   lines.push('- Use a bounded wait instead of guessing that a page is ready after a pause.');

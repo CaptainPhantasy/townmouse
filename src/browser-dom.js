@@ -152,12 +152,15 @@ function pageCatalog(options) {
     }
     // A catalog is a read path: it is served to view-only grants. A password
     // field's value must never leave the page through it; the image shows
-    // bullets and /content omits form values for the same reason.
+    // bullets and /content omits form values for the same reason. The input's
+    // type is reported so the server can hold the same line for every other
+    // path a control's value takes.
     const isPassword = el.tagName === 'INPUT' && String(el.type || '').toLowerCase() === 'password';
     const descriptor = {
       ref,
       role: roleFor(el),
       tag: el.tagName.toLowerCase(),
+      type: el.tagName === 'INPUT' ? String(el.type || '').toLowerCase() : undefined,
       name: labelFor(el),
       box,
       visible,
@@ -415,7 +418,7 @@ async function resolveRef(page, ref) {
   return null;
 }
 
-// Cheap position read for the per-second viewer snapshot. The full layout
+// Cheap position read for a picture taken for a viewer on request. The full layout
 // signature is only needed when deciding whether a target is stale.
 async function scrollPosition(page) {
   try {

@@ -67,11 +67,29 @@ body.workspace {
   height: 24px;
   background: url('/icon.svg') center / contain no-repeat;
 }
-.workspace .terminal-title::after {
-  content: ' / Shell';
+/* The shell this window is in, named by the page script so the title and the
+   lit chip are always the same session. A long name is cut, never wrapped. */
+.workspace .terminal-title { min-width: 0; }
+.workspace .terminal-title > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+/* The title gives way last, and by a fraction of a pixel at first (flex
+   rounding). That is clipped, not turned into an ellipsis; workspace.mjs
+   decides which, once the row has settled. */
+.workspace .terminal-title > span.title-clip { text-overflow: clip; }
+.workspace .terminal-title-session {
   font-weight: 400;
   color: var(--ws-muted);
 }
+/* When the header is tight (a dock is open, or a browser pane sits beside
+   it) space is given up in this order: the row of chips scrolls, the pill
+   loses its folder, and only then is the title cut. The title names the
+   current shell, so it gives way last, and almost never entirely. */
+.workspace .terminal-title { flex-shrink: 0.01; min-width: 9em; }
+.workspace .t1session-tabs { flex-shrink: 4; min-width: 100px; }
+.workspace-session-pill { flex-shrink: 3; min-width: 11ch; }
 .workspace .terminal-status { border: 0; background: transparent; color: var(--ws-muted); font-size: 12px; }
 .workspace .terminal-status.connected { color: var(--ws-blue); }
 .workspace .status-dot.connected { background: var(--ws-blue); }
@@ -85,7 +103,8 @@ body.workspace {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  max-width: 18ch;
+  /* The current shell and its folder; a long one is cut, chevron stays. */
+  max-width: min(30ch, 30vw);
   padding: 4px 10px;
   border: 1px solid var(--ws-control);
   border-radius: 9px;
@@ -105,6 +124,20 @@ body.workspace {
   border-radius: 50%;
   background: var(--ws-blue);
 }
+.workspace-session-pill-label {
+  display: flex;
+  flex: 0 1 auto;
+  min-width: 0;
+  white-space: nowrap;
+}
+.workspace-session-pill-name { flex: 0 0 auto; }
+/* The folder is the first thing the header gives up; the name stays. */
+.workspace-session-pill-folder {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .workspace-session-pill::after {
   content: '▾';
   font-size: 10px;
@@ -122,33 +155,53 @@ body.workspace {
 }
 .workspace-reconnect[hidden], .workspace-session-pill[hidden] { display: none !important; }
 
-/* Terminal sessions */
-.workspace .t1session-tabs { display: flex; align-items: center; gap: 6px; margin-left: 4px; overflow: hidden; }
-.workspace .t1session-tab {
-  min-height: 44px;
-  padding: 4px 10px;
-  font-size: 11px;
-  background: transparent;
-  border: 1px solid transparent;
+/* Shell sessions: one chip per live shell, the server's list in the server's
+   order. The strip scrolls sideways when it is full and never wraps, so the
+   header stays one line. The current chip carries the control boundary
+   (motion 4, active tab feedback); the others stay quiet but are whole
+   buttons, each with its close control. Base sizes live in
+   features/session-manager.mjs. */
+.workspace .t1session-tabs { display: flex; align-items: center; gap: 6px; margin-left: 4px; }
+.workspace .t1session-strip { gap: 2px; }
+.workspace .t1session-chip {
+  padding-right: 2px;
   border-radius: 9px;
-  color: var(--ws-muted);
+  transition: background-color 200ms var(--ws-ease), border-color 200ms var(--ws-ease), color 200ms var(--ws-ease);
 }
-.workspace .t1session-tab.active {
+/* Hover is the paper tone, as on list rows: the glass tone vanishes on the
+   near-white header, which left the pointer shape as the only sign that a
+   chip could be clicked. */
+.workspace .t1session-chip:hover { background: var(--ws-paper); color: var(--ws-ink); }
+.workspace .t1session-chip.active:hover { background: var(--ws-glass); color: var(--ws-blue); }
+.workspace .t1session-chip.active {
   color: var(--ws-blue);
   background: var(--ws-glass);
   border-color: var(--ws-control);
 }
-.workspace .t1session-tab.t1session-new {
-  width: 44px;
-  min-width: 44px;
-  padding: 0;
-  justify-content: center;
-  font-size: 18px;
+.workspace .t1session-tab {
+  padding: 4px 8px;
+  border-radius: 9px;
+}
+.workspace .t1session-close {
+  /* Compact for a mouse; the rule below makes it 44 on a touch screen. */
+  min-width: 28px;
+  border-radius: 8px;
+}
+@media (pointer: coarse) {
+  .workspace .t1session-close { min-width: 44px; }
+}
+.workspace .t1session-close:hover { color: var(--ws-danger); }
+.workspace .t1session-new {
   color: var(--ws-blue);
   background: var(--ws-glass);
   border: 1px solid var(--ws-control);
   border-radius: 10px;
 }
+/* The grabbing cursor once used here announced a reorder that did not
+   persist. A chip is a button, and says so only as a button does; its tooltip
+   says what a click does. Nothing in the row is draggable. */
+.workspace .t1session-tab,
+.workspace .t1session-close { cursor: pointer; }
 
 /* Workspace navigation */
 .workspace-nav {
@@ -935,7 +988,6 @@ body.split-dragging { user-select: none; }
   .workspace .terminal-header { min-height: 48px; padding: 4px 8px; gap: 5px; }
   .workspace .terminal-title { font-size: 12px; gap: 6px; }
   .workspace .terminal-title::before { width: 20px; height: 20px; }
-  .workspace .terminal-title::after { content: ''; }
   .workspace .terminal-status { font-size: 11px; }
   .workspace .statuswrap { gap: 4px; }
   .workspace .t1session-tabs { display: none !important; }
@@ -1094,6 +1146,21 @@ body.split-dragging { user-select: none; }
   justify-content: flex-end;
   gap: 8px;
 }
+/* Which version is running: a quiet line under the Settings title, in the bar
+   that stays put while the dock scrolls. */
+.workspace #settingsModal .settings-heading {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.workspace #settingsModal .settings-version {
+  margin: 0;
+  color: var(--ws-muted);
+  font-size: 12px;
+  line-height: 1.35;
+  font-variant-numeric: tabular-nums;
+}
 /* The dock scrolls; keep the way out visible at the top on touch screens. */
 .workspace #settingsModal .settings-panel { padding-top: 0; }
 .workspace #settingsModal .settings-dock-bar {
@@ -1177,6 +1244,98 @@ body.split-dragging { user-select: none; }
 }
 .session-menu .drawer-list { margin-bottom: 12px; flex: 1 1 auto; min-height: 0; overflow-y: auto; }
 .session-menu #session-menu-new { flex: 0 0 auto; }
+
+/* Sessions list: every shell in the server's order, the current one marked,
+   Rename and Close on each row, and the limit said where it would be hit. */
+.session-menu-count { margin: -6px 0 10px 4px; font-size: 11px; color: var(--ws-muted); font-variant-numeric: tabular-nums; }
+.session-menu-count:empty { display: none; }
+.session-row { display: flex; align-items: center; gap: 2px; border-radius: 10px; }
+/* The current row takes the list's usual active fill and check. */
+.session-row-main { flex: 1 1 auto; min-width: 0; }
+.session-row-main .drawer-row-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* A folder or a name can have no space to wrap at; it may break anywhere. */
+.session-row-main .drawer-row-copy::after { min-width: 0; overflow-wrap: anywhere; }
+/* The check marks the current shell. The other rows do not need a chevron to
+   say they switch; the description already does. */
+.session-row-main:not(.active)::after { content: none; }
+.session-row-action {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  min-width: 32px;
+  min-height: 44px;
+  padding: 0;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--ws-muted);
+}
+.session-row-action:hover { background: var(--ws-paper); color: var(--ws-ink); }
+.session-row-action:focus-visible { outline: 2px solid var(--ws-blue); outline-offset: -2px; }
+.session-row-close:hover { color: var(--ws-danger); }
+.session-row-action svg { width: 18px; height: 18px; }
+/* While a name is being edited the field has the row to itself. */
+.session-row.renaming .session-row-action { visibility: hidden; }
+.session-row.renaming .session-row-main > svg { display: none; }
+.session-row-input {
+  width: 100%;
+  min-height: 36px;
+  padding: 4px 8px;
+  border: 1px solid var(--ws-control);
+  border-radius: 7px;
+  background: white;
+  color: var(--ws-ink);
+  font-size: 14px;
+}
+.session-menu-empty { margin: 0; padding: 10px 10px 12px; font-size: 12px; line-height: 1.5; color: var(--ws-muted); }
+@media (pointer: coarse) {
+  .session-row-action { width: 44px; min-width: 44px; }
+}
+
+/* No shell open: what happened, and the one way forward. It takes the
+   terminal's place in the flow; nothing floats over a live surface. */
+.session-empty {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 24px;
+  text-align: center;
+  color: var(--ws-muted);
+}
+.session-empty h2 { margin: 0; font-size: 18px; letter-spacing: -.3px; color: var(--ws-ink); }
+.session-empty p { margin: 0; max-width: 46ch; font-size: 14px; line-height: 1.6; }
+.session-empty-output {
+  margin: 8px 0 0;
+  max-width: 100%;
+  max-height: 9em;
+  overflow: auto;
+  padding: 10px 12px;
+  border: 1px solid var(--ws-line);
+  border-radius: 9px;
+  background: var(--ws-paper);
+  color: var(--ws-ink);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  line-height: 1.5;
+  text-align: left;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.session-empty button {
+  margin-top: 12px;
+  min-height: 44px;
+  padding: 0 16px;
+  border: 1px solid var(--ws-control);
+  border-radius: 9px;
+  background: var(--ws-glass);
+  color: var(--ws-ink);
+  font-size: 13px;
+}
 
 /* Short landscape screens (iPhone at 852x393): the tablet rail must compact
    instead of pushing Tools below the viewport. */
@@ -1374,9 +1533,24 @@ body.split-dragging { user-select: none; }
   font-size: 12px;
   line-height: 1.4;
 }
-.workspace .banner.error { display: block; background: #f6d9d5; color: #5a1b15; }
-.workspace .banner.warn { display: block; background: #f4e6c2; color: #45360f; }
-.workspace .banner.info { display: block; background: #e7eef9; color: #1c3352; }
+.workspace .banner.error { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; background: #f6d9d5; color: #5a1b15; }
+.workspace .banner.warn { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; background: #f4e6c2; color: #45360f; }
+/* A notice stays until the person has read it; it is not a toast. */
+.workspace .banner.info { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; background: #e7eef9; color: #1c3352; }
+.workspace .banner-text { flex: 1 1 12ch; min-width: 0; overflow-wrap: anywhere; }
+.workspace .banner button {
+  flex: 0 0 auto;
+  min-height: 36px;
+  padding: 0 12px;
+  border: 1px solid currentColor;
+  border-radius: 8px;
+  background: transparent;
+  color: inherit;
+  font-size: 12px;
+}
+@media (pointer: coarse) {
+  .workspace .banner button { min-height: 44px; }
+}
 
 .workspace .t1toast-host {
   position: static;

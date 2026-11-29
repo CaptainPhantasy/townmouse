@@ -14,7 +14,10 @@
  * reconnect).
  */
 
+const { ownerCookie: mintOwnerCookie, pageHeaders } = require('./helpers/owner-page.cjs');
 const http = require('http');
+const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const { spawn } = require('child_process');
 const WebSocket = require('ws');
@@ -82,8 +85,10 @@ async function run() {
   console.log('TerminalOne feature verification: resume + mobile');
   console.log(`Target: ${BASE_URL}\n`);
 
+  // Its own state folder, so the run touches nothing of the owner's.
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'townmouse-feature-'));
   const server = spawn('node', [path.join(__dirname, '..', 'src', 'server.js')], {
-    env: { ...process.env, PORT: String(PORT) },
+    env: { ...process.env, PORT: String(PORT), TOWNMOUSE_STATE_DIR: stateDir },
     stdio: ['ignore', 'pipe', 'pipe']
   });
   let serverLog = '';
@@ -234,20 +239,39 @@ async function run() {
     wsSend(ws1, { type: 'input', data: 'echo RESUME_MARKER_12345\n' });
     await sleep(400); // let the shell echo + run
 
-    const adminAfter = (await get('/admin/sessions')).body;
-    const adminJson = JSON.parse(adminAfter);
-    assert(adminJson.active >= 1, 'session present in admin list while attached');
+    // A shell a page starts is the owner's. The list is read with the owner's
+    // key, which the page gets from the route that answers it alone; an
+    // agent's token lists only the shells agents started.
+    // Opened as a browser opens the page: the cookie goes only to a navigation.
+    const cookie = await mintOwnerCookie(BASE_URL, '/');
+    const boot = await fetch(`${BASE_URL}/api/panes/bootstrap`, { headers: pageHeaders(cookie) });
+    const ownerKey = ((await boot.json()) || {}).ownerKey;
+    assert(!!ownerKey, 'the owner page received its key');
+    const token = fs.readFileSync(path.join(os.homedir(), '.townmouse', 'pane-token'), 'utf8').trim();
+    const listSessions = async () => {
+      const response = await fetch(`${BASE_URL}/api/sessions`, { headers: { 'X-Townmouse-Owner': ownerKey } });
+      assert(response.status === 200, `GET /api/sessions with the owner's key answered ${response.status}`);
+      return response.json();
+    };
+    const listed = await listSessions();
+    assert(listed.sessions.length >= 1, 'session present in the session list while attached');
+    assert(listed.sessions.every((session) => session.createdBy === 'human'), 'a shell a page started is the owner\'s');
+    // The same list to an agent: none of the owner's shells, only their count.
+    const agentsView = await (await fetch(`${BASE_URL}/api/sessions`, { headers: { 'X-Townmouse-Token': token } })).json();
+    assert(agentsView.sessions.length === 0, 'an agent\'s list does not show the owner\'s shell');
+    assert(agentsView.ownerStarted === listed.sessions.length, 'an agent\'s list counts the owner\'s shells');
 
-    // Hard-close WITHOUT sending close → must trigger grace, not kill.
+    // Hard-close WITHOUT sending close → the shell must keep running, not die.
     ws1.terminate();
     await sleep(500);
 
-    // 3) PTY should still be alive (resumable) per admin endpoint.
-    const adminDropped = JSON.parse((await get('/admin/sessions')).body);
-    const entry = adminDropped.sessions.find((s) => s.id === sid);
-    assert(!!entry, 'session still in admin list after unexpected drop');
-    assert(entry.resumable === true, `session is resumable after drop (attached=${entry.attached})`);
-    assert(adminDropped.resumableCount >= 1, `resumableCount reflects it (${adminDropped.resumableCount})`);
+    // 3) PTY should still be alive (resumable) per the session list.
+    const dropped = await listSessions();
+    const entry = dropped.sessions.find((s) => s.id === sid);
+    assert(!!entry, 'session still in the list after unexpected drop');
+    assert(entry.viewers === 0 && entry.status === 'running',
+      `session is resumable after drop (viewers=${entry.viewers}, status=${entry.status})`);
+    assert(dropped.sessions.filter((s) => s.viewers === 0).length >= 1, 'the list shows it has no viewer');
 
     // 4) Reconnect and resume the SAME session id.
     const ws2 = await openWs();
@@ -278,12 +302,26 @@ async function run() {
     assert(replayed.includes('RESUME_MARKER_12345'), 'buffered output replayed on resume (marker present)');
 
     // 6) Session is now attached again.
-    const adminResumed = JSON.parse((await get('/admin/sessions')).body);
-    const entry2 = adminResumed.sessions.find((s) => s.id === sid);
-    assert(entry2 && entry2.attached === true, 'session attached again after resume');
+    const resumedList = await listSessions();
+    const entry2 = resumedList.sessions.find((s) => s.id === sid);
+    assert(entry2 && entry2.viewers >= 1, 'session attached again after resume');
 
     ws2.close();
     await sleep(300);
+
+    // Nobody is left asking for a token-less list: the old /admin/sessions
+    // routes let any local process list and kill the owner's shells.
+    const unauthenticated = await get('/api/sessions');
+    assert(unauthenticated.statusCode === 403, 'the session list refuses a caller without the workspace token');
+    const cookieAlone = await fetch(`${BASE_URL}/api/sessions`, { headers: { Cookie: cookie } });
+    assert(cookieAlone.status === 403, 'the owner\'s cookie alone does not open the session API');
+    const agentsClose = await fetch(`${BASE_URL}/api/sessions/${sid}`, { method: 'DELETE', headers: { 'X-Townmouse-Token': token } });
+    const agentsCloseBody = await agentsClose.json().catch(() => ({}));
+    assert(agentsClose.status === 403 && agentsCloseBody.code === 'OWNER_ONLY', 'an agent cannot close a shell the owner started');
+    assert((await listSessions()).sessions.some((session) => session.id === sid), 'and the shell is still there');
+    const oldRoute = await get('/admin/sessions');
+    assert(oldRoute.statusCode === 404, 'the unauthenticated /admin/sessions route is gone');
+    fs.rmSync(stateDir, { recursive: true, force: true });
 
     // ── resume-failed fallback ─────────────────────────────────────────────
     console.log('\nResume-failed fallback:');

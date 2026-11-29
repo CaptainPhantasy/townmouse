@@ -40,6 +40,8 @@ const { createRequestBoundary } = require('./request-boundary');
 const { installStaticDependencies } = require('./static-deps');
 const isTrustedRequest = createRequestBoundary(PORT, process.env.TERMINALONE_TRUSTED_ORIGINS || '');
 const MAX_CONCURRENT_SESSIONS = 10;
+// Reported by the health check, so a running copy can say which version it is.
+const APP_VERSION = require('../package.json').version;
 
 // Input typed in the moment between the socket opening and the shell existing
 // used to be discarded without a word, which read as "my typing does not work"
@@ -62,10 +64,17 @@ const VOICE_TMP_BASE = path.join(os.homedir(), '.cache', 'terminalone');
 const VOICE_DEFAULT_ARGS = '{audio} --model {model} --language {language} --output_format txt --output_dir {dir} --verbose False --fp16 False';
 const VOICE_PLACEHOLDERS = new Set(['audio', 'model', 'language', 'dir', 'base', 'output']);
 
-// Resume: when a WS drops unexpectedly, keep the PTY alive this long so the
-// client can reconnect to the same session. Output produced while detached
-// (and while attached) is buffered in a ring and replayed on resume.
-const RESUME_GRACE_MS = 5 * 60 * 1000;
+// A session is a shell the person or an agent opened on purpose. It keeps
+// running while nobody views it (output is buffered in a ring and replayed on
+// resume) until it is closed, its shell exits, or the app stops. It used to be
+// killed five minutes after the last viewer left, which silently destroyed
+// every shell the person had merely switched away from.
+const SESSION_NAME_MAX = 40;
+// An agent's "show this session" request only counts as fresh for this long.
+const ACTIVATION_TTL_MS = 60 * 1000;
+// Minted per process. A page that reconnects to a different epoch knows the
+// app was restarted, which is not the same thing as one session being closed.
+const SESSION_EPOCH = crypto.randomUUID();
 
 // A shell that cannot start exits immediately. Respawning it without a limit
 // produced roughly 26 respawns per second, indefinitely, and looked like a
@@ -74,7 +83,23 @@ const RAPID_EXIT_MS = 1500;
 const MAX_RAPID_RESPAWNS = 5;
 const RESPAWN_BASE_MS = 100;
 const RESPAWN_MAX_MS = 5000;
+// The shell's recent output is kept so that every rejoin can show it: the
+// most recent RESUME_BUFFER_MAX characters (measured 2026-11-29: rebuilding a
+// replay from that much costs about 20 ms on the server). Eviction is done in
+// batches of about RESUME_BUFFER_EVICTION so it runs once per that much output
+// rather than on every piece the terminal engine delivers. Small pieces are
+// gathered into blocks of about RESUME_BLOCK.
 const RESUME_BUFFER_MAX = 512 * 1024;
+const RESUME_BUFFER_EVICTION = 64 * 1024;
+const RESUME_BLOCK = 16 * 1024;
+// When eviction cuts a line, the rest of that line is dropped, up to this far.
+const RESUME_LINE_TRIM_MAX = 4096;
+// Instructions in a shell's output that do something on the page as soon as
+// they are shown: OSC 52 sets the clipboard, OSC 777 raises a notification.
+// They act the first time their output is shown. Output is now replayed at
+// every rejoin, so a replay of output shown before must not carry them, or
+// every rejoin would overwrite the clipboard with something old.
+const SIDE_EFFECT_SEQUENCE = /\x1b\](?:52;[cCsS];[A-Za-z0-9+/=]*|777;[^\x07\x1b]*)(?:\x07|\x1b\\)/g;
 
 // ─── In-memory state ──────────────────────────────────────────────────────────
 
@@ -87,8 +112,16 @@ const pingTimers = new Map();
 /** @type {Map<string, NodeJS.Timeout>} */
 const pongTimers = new Map();
 
-/** @type {Map<string, NodeJS.Timeout>} */
-const graceTimers = new Map();
+// Session registry. `activeSessions` also holds the short-lived placeholder a
+// connection starts as; only sessions with `listed` set ever had a shell and
+// only those are counted, listed or closed.
+/** The session a viewer attached to most recently. */
+let activeSessionId = null;
+/** Creation order, for the default "Shell N" names. Never reused in one run. */
+let sessionCounter = 0;
+/** The newest explicit "show this session" request, if it is still fresh. */
+let activation = null;
+let activationSeq = 0;
 
 // ─── Structured logger ───────────────────────────────────────────────────────
 
@@ -123,6 +156,172 @@ function countRealShells(excludeId) {
   return n;
 }
 
+// ─── Session registry ────────────────────────────────────────────────────────
+// One description of "which shells exist". The page's row, its Sessions list,
+// /health and the agent API are all read from here, so they cannot disagree.
+
+/** The record every connection and every agent-created session starts from. */
+function newSessionRecord(ws, createdBy = 'human') {
+  return {
+    id: uuidv4(),
+    command: resolveShell(),
+    ptyProcess: undefined,
+    sessionActive: true,
+    processExited: false,
+    ws,
+    startedAt: null,
+    // The shell's recent output, kept for every rejoin (see bufferOutput).
+    // `outputChars` counts all of it ever, so the retained part starts at
+    // outputChars - outputBuffered.
+    outputBlocks: [],
+    outputPieces: [],
+    outputPending: 0,
+    outputBuffered: 0,
+    // Output before this offset, counted like `outputChars`, has been shown
+    // to a viewer, live or in a replay. See withoutRepeatedEffects.
+    shownUpTo: 0,
+    lastCols: 120,
+    lastRows: 40,
+    lastDataCols: null,
+    lastDataRows: null,
+    widthChanged: false,
+    outputChars: 0,
+    resizeMarkers: [],
+    sockets: ws ? new Set([ws]) : new Set(),
+    userClosed: false,
+    // Set the first time a shell starts; only then is the session listed.
+    listed: false,
+    name: '',
+    createdBy,
+    createdAt: null,
+    lastViewedAt: null
+  };
+}
+
+/** @returns {{ ok: true, value: string } | { ok: false, error: string }} */
+function validSessionName(value) {
+  if (typeof value !== 'string') return { ok: false, error: 'name must be a string' };
+  const name = value.trim();
+  if (!name) return { ok: false, error: 'name must not be empty' };
+  if (name.length > SESSION_NAME_MAX) return { ok: false, error: `name must be at most ${SESSION_NAME_MAX} characters` };
+  if (/[\u0000-\u001f\u007f]/.test(name)) return { ok: false, error: 'name must not contain control characters' };
+  return { ok: true, value: name };
+}
+
+function nameInUse(name, exceptId) {
+  for (const s of activeSessions.values()) {
+    if (s.listed && s.id !== exceptId && s.name === name) return true;
+  }
+  return false;
+}
+
+function listedSessions() {
+  return [...activeSessions.values()].filter((s) => s.listed);
+}
+
+function openSockets(session) {
+  return [...(session.sockets || [])].filter((socket) => socket.readyState === WebSocket.OPEN);
+}
+
+/** The session a viewer looked at most recently, other than `exceptId`. */
+function mostRecentlyViewed(exceptId) {
+  let best = null;
+  for (const s of listedSessions()) {
+    if (s.id === exceptId) continue;
+    if (!best || (s.lastViewedAt || 0) > (best.lastViewedAt || 0)) best = s;
+  }
+  return best;
+}
+
+function serializeSession(s) {
+  return {
+    id: s.id,
+    name: s.name,
+    command: s.command || resolveShell(),
+    cwd: s.shellCwd || null,
+    createdBy: s.createdBy,
+    createdAt: s.createdAt,
+    startedAt: s.startedAt || null,
+    lastViewedAt: s.lastViewedAt,
+    viewers: openSockets(s).length,
+    active: s.id === activeSessionId,
+    status: s.processExited ? 'restarting' : 'running'
+  };
+}
+
+/**
+ * Everything a client needs to draw the row. Who is asking decides how much
+ * of it they see, as with panes. The owner's page sees every shell. An agent
+ * sees the shells agents started, in row order, and of the owner's shells only
+ * how many there are (`ownerStarted`): no id, name or folder. `activeSessionId`
+ * and `activation` refer to a shell the caller may see, or are null.
+ * `activation` is an explicit request to show a shell, while it is still fresh.
+ * @param {'owner'|'agent'} viewer
+ */
+function sessionState(viewer = 'owner') {
+  const all = listedSessions();
+  const shown = viewer === 'agent' ? all.filter((s) => s.createdBy === 'agent') : all;
+  const seen = new Set(shown.map((s) => s.id));
+  const state = {
+    epoch: SESSION_EPOCH,
+    sessions: shown.map(serializeSession),
+    activeSessionId: activeSessionId && seen.has(activeSessionId) ? activeSessionId : null,
+    max: MAX_CONCURRENT_SESSIONS
+  };
+  if (viewer === 'agent') state.ownerStarted = all.length - shown.length;
+  const current = activation && Date.now() - activation.at <= ACTIVATION_TTL_MS && seen.has(activation.id)
+    ? activation
+    : null;
+  state.activation = current ? { seq: current.seq, id: current.id, at: current.at } : null;
+  return state;
+}
+
+/** Tell every attached page what exists now. `except` just received its own copy. */
+function broadcastSessions(except) {
+  const data = JSON.stringify({ type: 'sessions', ...sessionState() });
+  let reached = 0;
+  for (const s of activeSessions.values()) {
+    for (const socket of s.sockets || []) {
+      if (socket === except || socket.readyState !== WebSocket.OPEN) continue;
+      try { socket.send(data); reached += 1; } catch (_) { /* its close handler cleans up */ }
+    }
+  }
+  return reached;
+}
+
+function sendSessionState(ws) {
+  sendToSocket(ws, { type: 'sessions', ...sessionState() });
+}
+
+/**
+ * Start a session nobody is viewing yet: an agent opening a shell for the
+ * person, or a fresh shell with a chosen name.
+ * @param {{ cwd?: string, name?: string, createdBy: 'human'|'agent', activate?: boolean }} options
+ * @returns {Session}
+ */
+function createSession({ cwd, name, createdBy, activate }) {
+  const session = newSessionRecord(null, createdBy);
+  session.sessionActive = false;
+  session.name = name || '';
+  activeSessions.set(session.id, session);
+  if (!spawnShell(session, cwd)) {
+    activeSessions.delete(session.id);
+    throw Object.assign(new Error('The shell could not be started.'), { status: 500 });
+  }
+  info(session.id, 'Session created', { createdBy, name: session.name });
+  if (activate) activateSession(session);
+  broadcastSessions();
+  return session;
+}
+
+// An explicit "show this session" request. Every open terminal page follows
+// it once, while it is fresh; the person asked for it.
+function activateSession(session) {
+  activationSeq += 1;
+  activation = { seq: activationSeq, id: session.id, at: Date.now() };
+  activeSessionId = session.id;
+}
+
 /** @param {import('ws').WebSocket} ws @param {string} code @param {string} message @param {string|null} id */
 function wsError(ws, code, message, id) {
   if (ws.readyState === WebSocket.OPEN) {
@@ -155,14 +354,107 @@ function sendToSession(session, payload) {
 
 // ─── Output ring buffer ──────────────────────────────────────────────────────
 
-/** Append PTY output to the session ring, evicting from the head when capped. */
+/** Where the next line starts at or after `from`; `from` when no line ends
+ *  within RESUME_LINE_TRIM_MAX. */
+function lineStartAt(text, from) {
+  const end = text.indexOf('\n', from);
+  return end >= 0 && end < from + RESUME_LINE_TRIM_MAX ? end + 1 : from;
+}
+
+/**
+ * Forget the resize markers that fell out of the ring. Of those before the
+ * retained output only the last still matters: it is the width that output
+ * starts at. Markers are recorded in order, so this stops at that one.
+ * @param {Session} session
+ * @param {number} start  Offset, from the shell's first character, of the
+ *   first retained character.
+ */
+function pruneResizeMarkers(session, start) {
+  const markers = session.resizeMarkers;
+  let drop = 0;
+  while (drop < markers.length - 1 && markers[drop + 1].at <= start) drop += 1;
+  if (drop > 0) markers.splice(0, drop);
+}
+
+/**
+ * Append PTY output to the session's ring: the most recent output, at most
+ * RESUME_BUFFER_MAX characters, kept for every rejoin.
+ *
+ * The terminal engine delivers small pieces (measured 2026-11-29: 30 to 60
+ * characters is typical and none is longer than 1024), so pieces are gathered
+ * into blocks and blocks are evicted in batches. Buffering is then a
+ * constant-time append per piece. The ring used to be one string cut on every
+ * append once full, about a tenth of a millisecond a time, which held a busy
+ * shell nobody was watching to about ten thousand pieces a second; and a rejoin
+ * used to empty it, so a second rejoin showed only what was printed since.
+ *
+ * Offsets in `outputChars` and `resizeMarkers` count from the shell's first
+ * character and never reset. The retained output is the tail that ends at
+ * `outputChars` and is `outputBuffered` long, and always begins at a line
+ * start.
+ * @param {Session} session
+ * @param {string} data
+ */
 function bufferOutput(session, data) {
-  session.outputBuffer += data;
-  if (session.outputBuffer.length > RESUME_BUFFER_MAX) {
-    // Keep only the tail beyond the cap so the most recent output survives.
-    const over = session.outputBuffer.length - RESUME_BUFFER_MAX;
-    session.outputBuffer = session.outputBuffer.slice(over);
+  const buffered = session.outputBuffered + data.length;
+  session.outputBuffered = buffered;
+  session.outputPieces.push(data);
+  session.outputPending += data.length;
+  if (session.outputPending >= RESUME_BLOCK || buffered > RESUME_BUFFER_MAX) {
+    session.outputBlocks.push(session.outputPieces.join(''));
+    session.outputPieces.length = 0;
+    session.outputPending = 0;
   }
+  if (buffered <= RESUME_BUFFER_MAX) return;
+
+  // Over the cap. Whole blocks go first, until less than a block above the low
+  // mark, so the next eviction is that far away. One block is always kept.
+  const low = RESUME_BUFFER_MAX - RESUME_BUFFER_EVICTION;
+  const blocks = session.outputBlocks;
+  let kept = buffered;
+  while (blocks.length > 1 && kept - blocks[0].length >= low) {
+    kept -= blocks[0].length;
+    blocks.shift();
+  }
+  // The head block now begins part way through a line. Start where the next
+  // one begins, so a rejoin does not open on a fragment of a line or inside an
+  // escape sequence. A lone low surrogate is never left at the head.
+  const head = blocks[0];
+  const from = Math.min(head.length, Math.max(0, kept - low));
+  let cut = Math.min(head.length, lineStartAt(head, from));
+  if (cut < head.length) {
+    const code = head.charCodeAt(cut);
+    if (code >= 0xDC00 && code <= 0xDFFF) cut += 1;
+  }
+  if (cut > 0) {
+    blocks[0] = head.slice(cut);
+    kept -= cut;
+  }
+  session.outputBuffered = kept;
+  pruneResizeMarkers(session, session.outputChars - kept);
+}
+
+/** The retained output of `session` as one string: the tail of what it printed. */
+function bufferedOutput(session) {
+  const blocks = session.outputPieces.length
+    ? session.outputBlocks.concat([session.outputPieces.join('')])
+    : session.outputBlocks;
+  return blocks.length === 1 ? blocks[0] : blocks.join('');
+}
+
+/**
+ * `raw` without the side-effecting instructions (see SIDE_EFFECT_SEQUENCE) of
+ * the part that was shown before. The rest is replayed as it was, so an
+ * instruction in output nobody has seen yet still acts when it is first shown.
+ * @param {Session} session
+ * @param {string} raw  The retained output
+ * @param {number} rawStart  Where `raw` begins, counted like `outputChars`
+ * @returns {string}
+ */
+function withoutRepeatedEffects(session, raw, rawStart) {
+  const shown = session.shownUpTo - rawStart;
+  if (shown <= 0) return raw;
+  return raw.replace(SIDE_EFFECT_SEQUENCE, (sequence, at) => (at < shown ? '' : sequence));
 }
 
 // ─── PTY helpers ────────────────────────────────────────────────────────────
@@ -181,33 +473,62 @@ function killPty(ptyProcess, id) {
 
 // ─── Session lifecycle ───────────────────────────────────────────────────────
 
-/** Clear the resume grace timer for a session, if any. */
-function clearGraceTimer(session) {
-  const gt = graceTimers.get(session.id);
-  if (gt) { clearTimeout(gt); graceTimers.delete(session.id); }
+/**
+ * A viewer stopped looking at `session`. The shell is the person's, not the
+ * window's: it keeps running with nobody attached until it is closed. Only
+ * when a session has no viewer at all does the heartbeat stop.
+ * @returns {boolean} true once no viewer is left
+ */
+function releaseSocket(session, ws) {
+  if (!session.sockets) session.sockets = new Set(session.ws ? [session.ws] : []);
+  session.sockets.delete(ws);
+  if (session.sockets.size > 0) {
+    // Other windows still hold this shell: hand ownership to one of them.
+    if (session.ws === ws || !session.ws) {
+      session.ws = [...session.sockets].find((socket) => socket.readyState === WebSocket.OPEN) || null;
+    }
+    return false;
+  }
+  session.ws = null;
+  session.sessionActive = false;
+  stopHeartbeat(session);
+  return true;
 }
 
-function cleanupSession(session) {
+/**
+ * End a session for good: tell its viewers why, stop the shell, forget it,
+ * and tell every other page the list changed. Safe to call more than once.
+ * @param {Session} session
+ * @param {'closed'|'exited'|'error'} reason  Who ended it: a person or agent,
+ *   the shell itself, or a shell that would not start.
+ */
+function cleanupSession(session, reason = 'closed') {
   const { id, ptyProcess } = session;
-  info(id, 'Cleaning up session');
+  if (!activeSessions.has(id)) return;
+  info(id, 'Cleaning up session', { reason });
 
   for (const socket of session.sockets || []) socket.voice = null;
-  clearGraceTimer(session);
+  // Said before the socket closes, so a page can tell "this session was
+  // ended" from "the connection dropped" and never reconnect into a new shell.
+  // The list still includes this session; the page knows which one ended.
+  sendToSession(session, { type: 'session-ended', sessionId: id, reason, ...sessionState() });
 
-  const pt = pingTimers.get(id);
-  clearInterval(pt);
-  pingTimers.delete(id);
-  const po = pongTimers.get(id);
-  clearTimeout(po);
-  pongTimers.delete(id);
+  stopHeartbeat(session);
 
+  session.sessionActive = false;
   if (ptyProcess) { killPty(ptyProcess, id); session.ptyProcess = undefined; }
   for (const socket of session.sockets || []) {
     try { socket.close(1000, 'session ended'); } catch (_) { /* already gone */ }
   }
   if (session.sockets) session.sockets.clear();
+  session.ws = null;
   activeSessions.delete(id);
-  info(id, 'Session cleaned up');
+  if (activeSessionId === id) {
+    const next = mostRecentlyViewed(id);
+    activeSessionId = next ? next.id : null;
+  }
+  info(id, 'Session cleaned up', { reason });
+  if (session.listed) broadcastSessions();
 }
 
 /** @param {Session} session */
@@ -258,7 +579,10 @@ function wirePtyToSession(ptyProcess, session) {
     // Always buffer so a subsequent resume can replay this output.
     bufferOutput(session, data);
     if (!session.sessionActive) return;
-    sendToSession(session, { type: 'output', data });
+    if (sendToSession(session, { type: 'output', data })) {
+      // Shown live, so whatever it instructs the page to do has been done.
+      session.shownUpTo = session.outputChars;
+    }
   });
 
   ptyProcess.once('exit', (code) => {
@@ -272,10 +596,10 @@ function wirePtyToSession(ptyProcess, session) {
     // If detached when the shell exits, there is nobody to receive a respawn —
     // tear the session down.
     if (!session.ws || session.ws.readyState !== WebSocket.OPEN) {
-      cleanupSession(session);
+      cleanupSession(session, 'exited');
       return;
     }
-    if (!session.sessionActive) { cleanupSession(session); return; }
+    if (!session.sessionActive) { cleanupSession(session, 'exited'); return; }
 
     // Stop rather than loop. Say what happened and what to check.
     if (session.rapidExits >= MAX_RAPID_RESPAWNS) {
@@ -283,7 +607,7 @@ function wirePtyToSession(ptyProcess, session) {
         'The shell exited immediately ' + session.rapidExits + ' times in a row, so it was '
         + 'not restarted again. Check $SHELL (currently ' + resolveShell()
         + ') and your shell profile.', id);
-      cleanupSession(session);
+      cleanupSession(session, 'error');
       return;
     }
 
@@ -295,7 +619,7 @@ function wirePtyToSession(ptyProcess, session) {
       if (session.sessionActive && session.ws && session.ws.readyState === WebSocket.OPEN) {
         spawnShell(session, session.shellCwd);
       } else {
-        cleanupSession(session);
+        cleanupSession(session, 'exited');
       }
     }, delay);
   });
@@ -303,16 +627,18 @@ function wirePtyToSession(ptyProcess, session) {
   ptyProcess.on('error', (err) => {
     error(id, 'PTY error', { err: err.message || String(err) });
     if (session.ws) wsError(session.ws, 'PROCESS_ERROR', `Process error: ${err.message || String(err)}`, id);
-    cleanupSession(session);
+    cleanupSession(session, 'error');
   });
 }
 
 // ─── Shell spawn helper ─────────────────────────────────────────────────────
 
 /**
- * Spawn the user's default shell into the session and wire it up.
+ * Spawn the user's default shell into the session and wire it up. The first
+ * shell is what makes a session real: it is listed and named from then on.
  * @param {Session} session
  * @param {string} [cwd]
+ * @returns {boolean} false when the shell could not be started
  */
 function spawnShell(session, cwd) {
   const { id } = session;
@@ -326,13 +652,21 @@ function spawnShell(session, cwd) {
   const shell = resolveShell();
 
   session.shellCwd = workingDir;
+  session.command = session.command || shell;
 
   let ptyProcess;
   try {
     ptyProcess = pty.spawn(shell, ['-l'], { name: 'xterm-256color', cols, rows, cwd: workingDir, env: ptyEnv });
   } catch (e) {
     error(id, 'shell spawn failed', { err: e.message });
-    return;
+    return false;
+  }
+
+  if (!session.listed) {
+    session.listed = true;
+    sessionCounter += 1;
+    session.createdAt = Date.now();
+    if (!session.name) session.name = `Shell ${sessionCounter}`;
   }
 
   session.ptyProcess = ptyProcess;
@@ -349,6 +683,7 @@ function spawnShell(session, cwd) {
     try { ptyProcess.write(queued); }
     catch (e) { error(id, 'pending input flush failed', { err: e.message }); }
   }
+  return true;
 }
 
 // ─── Resume: re-attach a new WebSocket to an existing session ────────────────
@@ -364,11 +699,18 @@ function spawnShell(session, cwd) {
  * @param {Session} target
  * @param {import('ws').WebSocket} ws
  * @param {{ cols: number, rows: number }} dims
- * @param {Session} placeholder  The throwaway connection session to retire.
+ * @param {Session} previous  What this socket was attached to: the throwaway
+ *   record a connection starts as, or a real session it is being re-pointed
+ *   away from (whose shell must keep running).
  */
-function resumeSession(target, ws, dims, placeholder) {
+function resumeSession(target, ws, dims, previous) {
   const { id } = target;
-  const bufferedBytes = target.outputBuffer ? target.outputBuffer.length : 0;
+  // The recent output is replayed to this page and kept. The shell will be
+  // rejoined again (a switch, a reload, a window opened anew) and must show the
+  // same thing each time. It used to be handed over and cleared here, so the
+  // second rejoin found nothing but what was printed since the first, which
+  // read as "my session is gone".
+  const raw = bufferedOutput(target);
   // The buffer was produced at the old PTY width. Replay it into an xterm set
   // to those dimensions, then fit the client to the new viewport. Replaying
   // old cursor-addressed output at a new width splits words and loses lines.
@@ -379,9 +721,14 @@ function resumeSession(target, ws, dims, placeholder) {
   // Use a control-code-free transcript of the final screen text instead.
   const transcript = target.widthChanged || replayCols !== dims.cols || replayRows !== dims.rows;
 
-  // Retire the placeholder connection session (the one created at connect).
-  activeSessions.delete(placeholder.id);
-  stopHeartbeat(placeholder);
+  // Retire what the socket was attached to. A placeholder is simply dropped;
+  // a real session only loses this viewer and keeps its shell.
+  if (previous.listed) {
+    releaseSocket(previous, ws);
+  } else {
+    activeSessions.delete(previous.id);
+    stopHeartbeat(previous);
+  }
 
   // Adopt the new connection onto the target session.
   target.ws = ws;
@@ -389,9 +736,6 @@ function resumeSession(target, ws, dims, placeholder) {
   if (!target.sockets) target.sockets = new Set();
   target.sockets.add(ws);
   ws.__sessionRef = target; // re-point handlers at the resumed session
-
-  // Cancel the resume grace countdown — we're live again.
-  clearGraceTimer(target);
 
   // Restart heartbeat for the new socket.
   startHeartbeat(target);
@@ -404,18 +748,20 @@ function resumeSession(target, ws, dims, placeholder) {
     sessionId: id,
     command: target.command || resolveShell(),
     cwd: target.shellCwd,
+    name: target.name,
+    epoch: SESSION_EPOCH,
     resumed: true,
     transcript,
     cols: replayCols,
     rows: replayRows
   });
 
-  if (target.outputBuffer) {
-    const raw = target.outputBuffer;
-    target.outputBuffer = '';
+  if (raw) {
+    // Markers count from the shell's first character; the retained output
+    // begins this far in.
+    const rawStart = target.outputChars - raw.length;
     let buf = raw;
     if (transcript) {
-      const rawStart = Math.max(0, target.outputChars - raw.length);
       let initial = { cols: replayCols };
       const segments = [];
       for (const marker of target.resizeMarkers) {
@@ -426,7 +772,14 @@ function resumeSession(target, ws, dims, placeholder) {
       }
       segments.unshift({ at: 0, cols: initial.cols });
       buf = replayTranscript(raw, segments).replace(/\n/g, '\r\n');
+    } else {
+      // A transcript has no control codes. A raw replay keeps the colours and
+      // cursor addressing, and with them any instruction to set the clipboard
+      // or raise a notification, which must not act a second time.
+      buf = withoutRepeatedEffects(target, raw, rawStart);
     }
+    // Shown now, either way.
+    target.shownUpTo = target.outputChars;
     // Send in chunks to avoid a single oversized WS frame.
     const CHUNK = 16 * 1024;
     for (let i = 0; i < buf.length; i += CHUNK) {
@@ -455,7 +808,7 @@ function resumeSession(target, ws, dims, placeholder) {
     catch (e) { warn(id, 'resume resize failed', { err: e.message }); }
   }
 
-  info(id, 'Session resumed', { bufferedBytes, replayCols, replayRows, cols: dims.cols, rows: dims.rows });
+  info(id, 'Session resumed', { replayChars: raw.length, transcript, replayCols, replayRows, cols: dims.cols, rows: dims.rows });
 }
 
 // ─── Speech-to-text helpers ─────────────────────────────────────────────────
@@ -699,6 +1052,15 @@ function finalizeVoice(session, ws) {
 
 // ─── Message dispatcher ─────────────────────────────────────────────────────
 
+/** Answer a page command that carried a requestId, so it can show the outcome where it was asked. */
+function commandResult(ws, data, outcome) {
+  if (!data || data.requestId == null) return;
+  const reply = { type: 'result', requestId: data.requestId, ok: outcome.ok };
+  if (!outcome.ok) { reply.code = outcome.code; reply.error = outcome.error; }
+  else if (outcome.name !== undefined) reply.name = outcome.name;
+  sendToSocket(ws, reply);
+}
+
 /** @param {Session} session @param {import('ws').WebSocket} ws @param {object} data */
 function handleMessage(session, ws, data) {
   if (!session.sessionActive && data.type !== 'resume' && data.type !== 'shell') return;
@@ -721,24 +1083,60 @@ function handleMessage(session, ws, data) {
         wsError(ws, 'SESSION_LIMIT', 'Maximum concurrent sessions reached', session.id);
         break;
       }
-      spawnShell(session, data.cwd || process.env.HOME || os.homedir());
-      if (ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify({ type: 'ready', sessionId: session.id, command: resolveShell(), cwd: session.shellCwd }));
+      if (!session.listed) session.createdBy = data.createdBy === 'agent' ? 'agent' : 'human';
+      if (!spawnShell(session, data.cwd || process.env.HOME || os.homedir())) {
+        wsError(ws, 'SHELL_SPAWN_FAILED', 'The shell could not be started.', session.id);
+        break;
       }
+      session.lastViewedAt = Date.now();
+      activeSessionId = session.id;
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({
+          type: 'ready', sessionId: session.id, command: resolveShell(), cwd: session.shellCwd,
+          name: session.name, epoch: SESSION_EPOCH
+        }));
+        sendSessionState(ws);
+      }
+      broadcastSessions(ws);
       break;
     }
     case 'resume': {
       // Look up the requested session and adopt it onto this connection.
       const targetId = String(data.sessionId || '');
       const target = activeSessions.get(targetId);
-      if (target && target.ptyProcess && !target.processExited) {
+      if (target && target.listed) {
         resumeSession(target, ws, clampDims(data.cols, data.rows), session);
+        target.lastViewedAt = Date.now();
+        activeSessionId = target.id;
+        sendSessionState(ws);
+        broadcastSessions(ws);
       } else {
         info(session.id, 'Resume failed — target not resumable', { targetId });
+        // The page decides what to do next from the real list, and says so.
         if (ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({ type: 'resume-failed', sessionId: targetId, reason: 'not-found' }));
+          ws.send(JSON.stringify({ type: 'resume-failed', sessionId: targetId, reason: 'not-found', ...sessionState() }));
         }
       }
+      break;
+    }
+    case 'sessions': {
+      sendSessionState(ws);
+      break;
+    }
+    case 'rename': {
+      const target = data.sessionId ? activeSessions.get(String(data.sessionId)) : session;
+      const refused = (code, error) => commandResult(ws, data, { ok: false, code, error });
+      if (!target || !target.listed) { refused('SESSION_NOT_FOUND', 'That session is no longer available.'); break; }
+      const checked = validSessionName(data.name);
+      if (!checked.ok) { refused('INVALID_NAME', `That name cannot be used: ${checked.error}.`); break; }
+      if (nameInUse(checked.value, target.id)) {
+        refused('NAME_IN_USE', `Another session is already named “${checked.value}”.`);
+        break;
+      }
+      target.name = checked.value;
+      info(target.id, 'Session renamed', { name: target.name });
+      commandResult(ws, data, { ok: true, name: target.name });
+      broadcastSessions();
       break;
     }
     case 'input': {
@@ -815,9 +1213,16 @@ function handleMessage(session, ws, data) {
       break;
     }
     case 'close': {
-      // Explicit user-initiated close → full teardown of this session.
-      session.userClosed = true;
-      if (session.ptyProcess && !session.processExited) cleanupSession(session);
+      // Explicit close → full teardown. With a sessionId it ends another
+      // session this page is not viewing; without one it ends its own.
+      const target = data.sessionId ? activeSessions.get(String(data.sessionId)) : session;
+      if (!target || !target.listed) {
+        commandResult(ws, data, { ok: false, code: 'SESSION_NOT_FOUND', error: 'That session is no longer available.' });
+        break;
+      }
+      target.userClosed = true;
+      commandResult(ws, data, { ok: true });
+      cleanupSession(target, 'closed');
       break;
     }
     case 'ping': {
@@ -882,36 +1287,19 @@ function bindWsToSession(ws, session) {
       activeSessions.delete(s.id);
       return;
     }
-    if (!s.sockets) s.sockets = new Set(s.ws ? [s.ws] : []);
-    s.sockets.delete(ws);
     // Other windows still hold this shell: keep it live and hand ownership to
     // one of them. Closing one window must not detach the rest.
-    if (s.sockets.size > 0) {
-      if (s.ws === ws || !s.ws) {
-        s.ws = [...s.sockets].find((socket) => socket.readyState === WebSocket.OPEN) || null;
-      }
+    if (!releaseSocket(s, ws)) return;
+    if (s.ptyProcess && !s.processExited) {
+      // The window went away, not the session. The shell keeps running, listed,
+      // until it is closed or the app stops.
+      info(s.id, 'Session detached; shell keeps running');
+    } else {
+      // No live shell to preserve — just drop the placeholder.
+      activeSessions.delete(s.id);
       return;
     }
-    // A socket that was superseded by a newer resume must not detach the new
-    // window or start a grace timer underneath it.
-    if (s.ws && s.ws !== ws) return;
-    // Unexpected drop: keep the PTY alive and start the resume grace window.
-    if (s.ptyProcess && !s.processExited) {
-      s.ws = null;
-      s.sessionActive = false;
-      stopHeartbeat(s);
-      if (!graceTimers.has(s.id)) {
-        info(s.id, 'Session entering resume grace', { graceMs: RESUME_GRACE_MS });
-        const gt = setTimeout(() => {
-          warn(s.id, 'Resume grace expired — cleaning up detached session');
-          cleanupSession(s);
-        }, RESUME_GRACE_MS);
-        graceTimers.set(s.id, gt);
-      }
-    } else {
-      // No live PTY to preserve — just drop the placeholder.
-      activeSessions.delete(s.id);
-    }
+    if (s.listed) broadcastSessions();
   });
 
   ws.on('error', (err) => {
@@ -945,10 +1333,14 @@ const OWNER_CAPABILITY = crypto.randomBytes(32).toString('hex');
 app.use((req, res, next) => {
   const ownerPage = req.method === 'GET' &&
     (req.path === '/' || req.path === '/index.html' || req.path === '/panes' || req.path === '/panes.html');
-  // Node's fetch (used by the integration tests) cannot send Sec-Fetch-Mode;
-  // a document navigation also identifies itself with Accept: text/html.
-  const navigates = req.get('Sec-Fetch-Mode') === 'navigate' ||
-    String(req.get('Accept') || '').includes('text/html');
+  // A navigation is known by the one detail a browser sets on every request
+  // and nothing else sends unless it sets it on purpose: Sec-Fetch-Mode.
+  // A plain HTTP client that merely asks for the page with "Accept: text/html"
+  // gets the page and no cookie. Sec-Fetch-Dest is deliberately not required:
+  // a document opened through a service worker's fetch() arrives as a
+  // navigation with dest "empty" (measured in Chrome on the terminal surface's
+  // second load), and requiring "document" would lock the person out of it.
+  const navigates = req.get('Sec-Fetch-Mode') === 'navigate';
   if (ownerPage && !req.get('Authorization') && navigates) {
     res.cookie(OWNER_COOKIE, OWNER_CAPABILITY, {
       httpOnly: true,
@@ -1011,7 +1403,9 @@ app.get('/health', (req, res) => {
   // cannot start instead of failing later with a stack trace.
   let browser = { engine: 'unknown' };
   try { browser = browserWorkspace.engineStatus(); } catch (_) { /* reported as unknown */ }
-  res.json({ status: 'ok', sessions: activeSessions.size, browser });
+  // The shells a person can see in the row, not the short-lived record every
+  // connection starts as.
+  res.json({ status: 'ok', version: APP_VERSION, sessions: listedSessions().length, browser });
 });
 app.get('/api/voice/settings', (req, res) => {
   res.json(voiceSettingsPayload());
@@ -1028,27 +1422,110 @@ app.put('/api/voice/settings', (req, res) => {
   }
   res.json({ ...checked.value, resolved: resolveVoiceCommand(checked.value.command) });
 });
-app.get('/admin/sessions', (req, res) => {
-  const sessions = Array.from(activeSessions.values()).map((s) => {
-    const resumable = !s.ws && !!s.ptyProcess && !s.processExited && graceTimers.has(s.id);
-    return {
-      id: s.id, command: s.command || resolveShell(),
-      startedAt: s.startedAt || null, durationMs: s.startedAt ? Date.now() - s.startedAt : null,
-      processExited: s.processExited,
-      attached: !!s.ws,
-      resumable,
-      bufferedBytes: s.outputBuffer ? s.outputBuffer.length : 0
-    };
+// ── Shell sessions for agents ────────────────────────────────────────────────
+// Same token, caller and error shapes as /api/panes. `auth` has already read
+// who is asking from the key: 'owner' is the person's page with its own key,
+// 'agent' is anything holding the workspace token. The person's page drives
+// the same actions over its own WebSocket; this is the agent's door.
+const sessionAuth = paneWorkspace.auth;
+const sessionRoute = paneWorkspace.route;
+// The owner is the owner's page; anything else is an agent.
+const sessionViewer = (req) => (req.caller === 'owner' ? 'owner' : 'agent');
+const refuse = (status, code, message, extra = {}) => {
+  throw Object.assign(new Error(message), { status, body: { error: message, code, ...extra } });
+};
+function liveSession(id) {
+  const session = activeSessions.get(String(id || ''));
+  if (!session || !session.listed) refuse(404, 'SESSION_NOT_FOUND', 'Session not found.');
+  return session;
+}
+// A shell belongs to whoever started it, as a pane does. Renaming, showing
+// and ending a shell the owner started are the owner's alone, whatever an
+// agent has been given; on a shell an agent started, any agent may.
+function requireSessionOwner(session, caller, verb) {
+  if (caller === 'owner' || session.createdBy === 'agent') return;
+  refuse(403, 'OWNER_ONLY', `The owner started this shell, so only the owner can ${verb} it.`);
+}
+function checkedName(value, exceptId) {
+  const checked = validSessionName(value);
+  if (!checked.ok) refuse(400, 'INVALID_NAME', `name cannot be used: ${checked.error}.`);
+  if (nameInUse(checked.value, exceptId)) {
+    refuse(409, 'NAME_IN_USE', `Another session is already named “${checked.value}”.`);
+  }
+  return checked.value;
+}
+
+// The shells that exist right now, in row order, as the caller may see them.
+app.get('/api/sessions', sessionAuth, sessionRoute(async (req, res) => {
+  res.json(sessionState(sessionViewer(req)));
+}));
+
+// Start a shell nobody is viewing yet. It appears in the person's row and
+// does not change which shell the person is looking at, unless `activate` is
+// asked for.
+app.post('/api/sessions', sessionAuth, sessionRoute(async (req, res) => {
+  const body = req.body || {};
+  // The key that asks decides whose shell it is. createdBy in the body is
+  // ignored, as it is for panes: it was how a client described itself, and
+  // trusting it let an agent label a shell as the owner's.
+  const createdBy = sessionViewer(req) === 'owner' ? 'human' : 'agent';
+  if (countRealShells() >= MAX_CONCURRENT_SESSIONS) {
+    // An agent that holds no shell it may close cannot make room itself, and
+    // must be told why rather than be sent looking for something to close.
+    if (createdBy === 'agent' && !listedSessions().some((s) => s.createdBy === 'agent')) {
+      const ownerStarted = listedSessions().length;
+      refuse(409, 'SESSION_LIMIT',
+        `All ${MAX_CONCURRENT_SESSIONS} sessions are in use and the owner started all ${ownerStarted} of them, so there is none an agent may close. Ask the owner to close one.`,
+        { max: MAX_CONCURRENT_SESSIONS, ownerStarted });
+    }
+    refuse(409, 'SESSION_LIMIT', 'Close a session before opening another.', { max: MAX_CONCURRENT_SESSIONS });
+  }
+  const name = body.name === undefined || body.name === null || body.name === '' ? '' : checkedName(body.name);
+  let cwd;
+  if (body.cwd !== undefined && body.cwd !== null && body.cwd !== '') {
+    cwd = String(body.cwd);
+    let stat = null;
+    try { stat = fs.statSync(cwd); } catch (_) { /* refused below */ }
+    if (!stat || !stat.isDirectory()) refuse(400, 'INVALID_CWD', 'cwd must be an existing directory.');
+  }
+  const session = createSession({
+    cwd, name,
+    createdBy,
+    activate: body.activate === true
   });
-  const resumableCount = sessions.filter((s) => s.resumable).length;
-  res.json({ active: activeSessions.size, max: MAX_CONCURRENT_SESSIONS, resumableCount, sessions });
-});
-app.post('/admin/sessions/:id/kill', (req, res) => {
-  const s = activeSessions.get(req.params.id);
-  if (!s) { res.status(404).json({ error: 'Session not found' }); return; }
-  cleanupSession(s);
-  res.json({ ok: true, id: req.params.id });
-});
+  res.json(serializeSession(session));
+}));
+
+// Give a shell a name the person can read. Names are unique.
+app.patch('/api/sessions/:id', sessionAuth, sessionRoute(async (req, res) => {
+  const session = liveSession(req.params.id);
+  requireSessionOwner(session, req.caller, 'rename');
+  session.name = checkedName((req.body || {}).name, session.id);
+  info(session.id, 'Session renamed', { name: session.name, by: sessionViewer(req) });
+  broadcastSessions();
+  res.json(serializeSession(session));
+}));
+
+// The one action that moves the person's view: every open terminal page shows
+// this shell. An agent uses it only when the person asked to see that shell.
+app.post('/api/sessions/:id/activate', sessionAuth, sessionRoute(async (req, res) => {
+  const session = liveSession(req.params.id);
+  requireSessionOwner(session, req.caller, 'show');
+  activateSession(session);
+  const windows = broadcastSessions();
+  info(session.id, 'Session activated', { by: sessionViewer(req), windows });
+  res.json({ activated: windows > 0, windows, session: serializeSession(session) });
+}));
+
+// End a shell and its shell process. A page that was viewing it moves to
+// another one. It cannot be taken back.
+app.delete('/api/sessions/:id', sessionAuth, sessionRoute(async (req, res) => {
+  const session = liveSession(req.params.id);
+  requireSessionOwner(session, req.caller, 'close');
+  session.userClosed = true;
+  cleanupSession(session, 'closed');
+  res.json({ closed: true, ...sessionState(sessionViewer(req)) });
+}));
 
 // ─── HTTP + WebSocket server ────────────────────────────────────────────────
 
@@ -1058,28 +1535,9 @@ const wss = new WebSocket.Server({ server, verifyClient: ({ req }) => isTrustedR
 wss.on('connection', (ws) => {
   // Each connection starts as a fresh placeholder session. It becomes "real"
   // when the client sends `shell`, or it adopts an existing session via `resume`.
-  const sessionId = uuidv4();
-  /** @type {Session} */
-  const session = {
-    id: sessionId,
-    command: null,
-    ptyProcess: undefined,
-    sessionActive: true,
-    processExited: false,
-    ws,
-    startedAt: Date.now(),
-    outputBuffer: '',
-    lastCols: 120,
-    lastRows: 40,
-    lastDataCols: null,
-    lastDataRows: null,
-    widthChanged: false,
-    outputChars: 0,
-    resizeMarkers: [],
-    sockets: new Set([ws]),
-    userClosed: false
-  };
-  activeSessions.set(sessionId, session);
+  const session = newSessionRecord(ws);
+  session.startedAt = Date.now();
+  activeSessions.set(session.id, session);
 
   bindWsToSession(ws, session);
   startHeartbeat(session);
@@ -1094,7 +1552,7 @@ async function shutdown(signal, exitCode = 0) {
   await paneWorkspace.closeAll().catch(err => error(null, 'Pane shutdown failed', {err:err.message}));
   await closeBrowsers().catch(err => error(null, 'Browser shutdown failed', {err:err.message}));
   const promises = Array.from(activeSessions.values()).map((s) => {
-    clearGraceTimer(s);
+    // A stopped app ends every shell; none of them survives the process.
     if (s.ptyProcess) killPty(s.ptyProcess, s.id);
     activeSessions.delete(s.id);
     return new Promise((r) => setTimeout(r, KILL_GRACE_MS + 100));

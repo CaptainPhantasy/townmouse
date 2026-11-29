@@ -24,10 +24,13 @@ so the two products run side by side on one machine.
 
 ## What it does (Or: Fewer tabs, more work)
 
-- **Terminal.** A real PTY with your shell, session resume, the key bar, themes,
-  and the existing terminal feature modules. The session pill opens a switcher
-  with every named shell and a New session action. The footer shows the shell,
-  working directory, and uptime. The terminal does not pretend to be a text box.
+- **Terminal.** A real PTY with your shell, the key bar, themes, and the
+  existing terminal feature modules. Every shell you open is a session with a
+  chip in the top row: click a chip to go back to that shell, close it from its
+  chip or from the Sessions list, and give it a name in the list. A shell keeps
+  running while you look at another one, until you close it or the app stops;
+  at most ten run at once. The footer shows the shell, working directory, and
+  uptime. The terminal does not pretend to be a text box.
 - **Pane workspace.** The native path for agent work. Open `/panes.html` for a
   2x2 grid of up to four live panes per tab, each one a terminal or a browser
   page. The orchestrator agent creates and drives them through the injected
@@ -41,8 +44,9 @@ so the two products run side by side on one machine.
   compatibility.
 - **Agent browser.** A separate context with control granted. Hide view keeps it
   running headless; reopen Agent to observe the same context. In the pane
-  workspace, the agent gets native access through the injected environment. The
-  single-browser view keeps its bearer-token path for compatibility.
+  workspace, the agent works through the injected environment, on its own panes
+  and on the owner's panes the owner has granted. The single-browser view keeps
+  its bearer-token path for compatibility.
 - **Three layouts.** Desktop sidebar, tablet rail, phone bottom navigation. The
   phone shows one task surface at a time; its key bar collapses to one row and
   expands on demand. After seven seconds without a touch, the phone chrome drops
@@ -70,7 +74,9 @@ is a production dependency because browser tabs and panes are real Chromium
 pages; `npm ci` downloads a compatible Chromium. If that download is skipped —
 npm 12 skips dependency install scripts by default — TownMouse falls back to an
 installed Chrome, Chromium, Edge, or Brave. Set `TERMINALONE_CHROME` to choose a
-specific binary. `GET /health` reports which engine resolved.
+specific binary. `GET /health` reports which engine resolved. The pages need a
+browser that marks its own requests: Chrome 76 or later, Safari 16.4 or later,
+or Firefox 90 or later.
 
 On Linux, npm 12 skips dependency install scripts by default and node-pty has no
 prebuilt Linux binary; install with `--allow-scripts=node-pty`, or run
@@ -107,6 +113,11 @@ townmouse --port 12000 --no-open
 `npx townmouse` runs it without a global install. The command starts the server,
 prints the URL, and opens a browser unless `--no-open` is passed; `--help` and
 `--version` do what they say.
+
+A running copy says which version it is by itself: on the line under the Menu
+title in the pane workspace, on the line under the Settings title in the
+terminal workspace, and in the window title. `GET /health` returns it as
+`version`.
 
 The first run creates `~/.townmouse` (mode 0700) holding the workspace token
 (mode 0600) and the attachment tree. Back that directory up before upgrades; it
@@ -251,6 +262,16 @@ rendered by the server, and its viewport reflows to the pane's actual size so
 text wraps at the pane edge. `alert`/`confirm`/`prompt` dialogs wait for an
 answer in a pane card (or `panes pane dialog`) instead of deadlocking the page.
 
+**Your panes are yours.** Each pane you open says in its header what an agent
+may do in it, under **Agent access**: **Private**, **View only**, or **Allow
+control**. These are the same three levels, in the same words, as the browser
+tab's Share row. Yours start Private, and no agent can see into one, read from
+it or type into it until you say so. When an agent needs one of your panes, it
+asks; the ask appears on that pane, with its reason, and you answer there: View
+only, Allow control, or Not now. Setting a pane back to Private ends what an
+agent was doing on it at once. The Orchestrator pane, and any pane an agent
+opens, belong to the agents, and are marked that way.
+
 Drop or paste a file or image onto a terminal pane. The file is uploaded once
 into the state directory's `attachments/<date>/` tree (25 MB per request; daily
 quota; old buckets archived), and a shell-quoted absolute path is inserted into
@@ -292,6 +313,7 @@ No code is copied between the browser and the terminal. Run the CLI directly:
 "$TOWNMOUSE_PANES_CLI" pane browser sizing fixed --width 1280 --height 800
 "$TOWNMOUSE_PANES_CLI" pane status <pane-id> --state blocked
 "$TOWNMOUSE_PANES_CLI" pane text <pane-id>
+"$TOWNMOUSE_PANES_CLI" pane request <pane-id> --level control --message "why"
 "$TOWNMOUSE_PANES_CLI" attach ./screenshot.png --pane <pane-id>
 ```
 
@@ -299,6 +321,24 @@ No code is copied between the browser and the terminal. Run the CLI directly:
 what it needs, what it returns, and what this connection may not do. `pane
 create` defaults to the current tab; a tab holds up to four panes and can mix
 terminals and browsers freely.
+
+A pane you open through the CLI or the API is yours to use, and so is the
+Orchestrator pane. A pane the owner opened is Private to you until they give it
+View only (you can read it) or Allow control (you can read and drive it).
+`panes state` says what you have on every pane, under `agentAccess`; a Private
+pane of the owner's appears there as an empty shape. A refusal names the pane's
+level and the command to ask for more:
+
+```sh
+"$TOWNMOUSE_PANES_CLI" pane request <pane-id> --level view|control --message "what you need it for"
+```
+
+The ask is shown on that pane, and the command waits for the answer (up to two
+minutes; `--timeout` changes it, `--no-wait` returns at once, `--cancel`
+withdraws it). It exits 0 when the owner gives access, 3 while the answer is
+still waiting, and 5 when the owner says Not now. A pane the owner just said Not
+now to cannot be asked about for five minutes. To show the owner one of your own
+panes, report it with `pane status` and bring it forward with `panes active`.
 
 `pane exec` runs one non-interactive command as a tracked job and returns its id,
 status, exit code, and output; `pane job` reads it again. `pane run` types into
@@ -313,7 +353,10 @@ name, value, state, and box, across cross-origin frames and open shadow roots.
 Coordinate clicks still work. Every action reports completed, missing,
 wrong-kind, failed, stale, or unconfirmed, and a target from a changed page is
 refused with "look again". `pane text` reads the page's visible text and says
-when it was cut short.
+when it was cut short. The owner's view of a browser pane is refreshed quickly
+only while someone can see it (up to 30 pictures a second while the page is
+changing) and not at all while they cannot; an agent's `observe` is its own
+capture and does not depend on that.
 
 Status is three separate facts, not one badge: the program is running or exited;
 the agent last reported a state (with the age of that report); and the last
@@ -325,6 +368,63 @@ working directories, browser URLs, pane order, and the active tab are saved in
 `~/.townmouse/workspace.json`. The PTYs start fresh, because a shell process
 does not survive its server. The layout does; the client sees a new epoch and
 is told that scrollback and running jobs were not restored.
+
+## Shell sessions (Or: every shell is accounted for)
+
+Every shell on the terminal screen is a session, and the top row lists them:
+one chip per live shell, in the order you opened them. A chip names its shell
+(`Shell 1`, `Shell 2`, or a name you give it), the current one is marked, and
+the title reads `Townmouse / <name>`. Clicking a chip, or pressing Enter on it
+from the keyboard, always takes you to that shell. It never starts another.
+Left and Right move between chips. On a phone the chips give way to the
+Sessions list, which the session pill opens.
+
+A shell keeps running while you look at another one, and after you close the
+browser or the computer sleeps, until you close it or the app stops. At most
+ten run at once. The Sessions list says how many are in use, and starting an
+eleventh is refused with that reason.
+
+### For a person (Or: three things to do with a shell)
+
+- **Switch.** Click a chip, or open the session pill (it names the current
+  shell) and choose from the list.
+- **Name.** In the Sessions list, press the pencil beside a shell. Enter
+  saves; Escape keeps the old name. Names are unique.
+- **Close.** Press the × on a chip, or Close in the list, or Close terminal in
+  Tools. Every close asks first and names the shell. Confirming ends that
+  shell and anything still running in it. If you closed the shell you were in,
+  the window moves to the next one. If it was the only one, the terminal area
+  says so and offers Start a shell. A shell is never started on your behalf.
+
+A reload brings back the same row and the same current shell. Come back to a
+shell by any route, a switch, a reload or a window opened anew, and it shows
+its recent output, once, and takes your typing at once. An app restart
+ends every shell, because each shell is a process of the app. Afterwards the
+window shows one new shell and says that the earlier ones ended. Nothing from
+before is listed as if it were still running.
+
+### For an agent (Or: the same list, the same actions)
+
+The shells agents start in the terminal row answer under `/api/sessions` with
+the same workspace token as the pane API, and in the command-line tool as
+`panes session`. A shell belongs to whoever started it: these commands reach
+the shells agents started, `session list` shows those and only counts yours,
+and an agent cannot rename, show or close a shell you started.
+
+```bash
+"$TOWNMOUSE_PANES_CLI" session list
+"$TOWNMOUSE_PANES_CLI" session create --name build --cwd ~/code/app
+"$TOWNMOUSE_PANES_CLI" session rename build --name tests
+"$TOWNMOUSE_PANES_CLI" session activate tests    # only when the owner asked to see it
+"$TOWNMOUSE_PANES_CLI" session close tests
+```
+
+A session is named by its name, its id, or the first eight or more characters
+of its id, among the shells in `session list`. Creating and renaming leave the
+shell the owner is looking at alone, and the owner sees each change in the row
+at once. `activate` is the one action that moves the owner's view: every open
+Townmouse terminal window shows that shell. Close the shells you start. They
+do not go away on their own.
 
 ## The single-browser workspace (Or: The compatibility wing)
 
@@ -361,16 +461,45 @@ agent work in the pane workspace, use the injected environment and
   against a process that already has unrestricted access to the host.
 - Grants protect cooperative API clients. They do not protect against a hostile
   process with host access.
+- On the pane workspace, a pane the person opens is Private to agents until they
+  grant View only or Allow control from that pane's header. The server enforces
+  it on every route, not only in the page: an agent cannot read, type into,
+  move, resize or close a Private pane, and sees none of its title, address,
+  folder or output. What an agent has on a pane is stated in every state
+  response (`agentAccess`). An agent's own panes, and the Orchestrator pane, are
+  every agent's to use.
+- On the terminal screen, a shell you open is yours: an agent cannot rename it,
+  bring your window to it, or close it, and its name and folder are not shown
+  to agents, only counted. The server enforces this on every route, not only in
+  the page. A shell an agent opens is any agent's to rename, show and close.
+- The server tells the owner's page from an agent by the key each presents,
+  never by a field in the request. The page is handed its own key once, by a
+  route that answers only a page reached by a navigation in a browser and only
+  to that page's own request; agents hold the workspace token. Neither is asked
+  for the other.
+- **What the per-pane setting holds against, and what it does not.** It holds
+  against an agent's own key (the `panes` command, a pane's environment). It
+  does not hold against a program on the same Mac that presents itself as the
+  owner's page: one making ordinary requests is refused, but one that sends a
+  browser's navigation details on purpose, or drives a real browser, is not told
+  apart from the page. That is what the next stage, agents separated from the
+  owner, is for.
 - Browser sessions and grants live in memory. Restarting the server closes them;
   saved browser profiles and seamless session persistence are not implemented.
+  The pane layout survives a restart; the grants on your panes do not, so your
+  panes come back Private and an agent asks again.
+- Shell sessions are processes of the app. Each keeps running, with or without
+  a viewer, until it is closed; all of them end when the app stops.
 - Browser audio, native file-picker and download dialogs, extensions, and
   password-manager integration are not provided. Dropped files use the
   attachment path above.
 - The browser viewer is image-based: it is remote interaction, not a native DOM
   exposed to the viewer's assistive technology.
-- Password fields are never returned in an element catalog, including to
-  view-only grants. The agent can focus and type into them without reading the
-  value.
+- A password field's value never comes back from a page, on any route: not in an
+  element catalog, not in the result of a click or of typing, not in the report
+  of the focused field, and a password field cannot be waited on. An agent can
+  focus and type into one without reading it, and the page still receives what
+  was typed.
 
 ### Your data (Or: The files that stay yours)
 

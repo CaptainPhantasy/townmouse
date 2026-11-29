@@ -42,7 +42,8 @@ TOWNMOUSE_PANES_CLI=<repo>/scripts/panes
 
 So it can create tabs, add panes, open URLs, run commands, read output, and send
 input natively. No connection code is copied between the browser and the
-terminal. The pane limits are 24 tabs, four panes per tab, 24 terminal panes, and
+terminal. A pane the owner opened is Private to it until the owner gives View
+only or Allow control; see "Whose pane is whose" in [panes.md](panes.md). The pane limits are 24 tabs, four panes per tab, 24 terminal panes, and
 32 browser contexts. The full command list is in [panes.md](panes.md).
 
 ## Layouts
@@ -82,7 +83,9 @@ Closing a tab destroys its context.
 The supplied endpoint accepts a Bearer token in the `Authorization` header:
 
 - `GET /content`: current URL, title, and visible text.
-- `GET /snapshot`: current URL, title, and JPEG image in base64.
+- `GET /snapshot`: current URL, title, and JPEG image in base64. A picture is
+  taken for the caller there and then. (The owner's own page adds `watch`,
+  `since` and `wait` to this; see "Pictures" below.)
 - `POST /action` with JSON: `navigate` (url), `back`, `forward`, `reload`,
   `click` (x,y in the dimensions returned by `/snapshot`), `type` (text), `key`
   (Puppeteer key name), `scroll` (deltaY).
@@ -95,10 +98,59 @@ Choose **Agent** to create a separate context with control granted. Hide view
 keeps the browser running headless. Reopen Agent to observe the same context.
 Revoking access also works on the agent context.
 
-The viewer samples images once per second when open. This is remote interaction,
-not a native browser DOM exposed to the viewer's assistive technology. Agents can
-use `/content` for text. Keyboard Tab moves through the workspace interface; the
-Send field, Tab, and Enter buttons interact with page inputs.
+## Pictures
+
+How often the viewer is shown a new picture depends on whether a person can see
+it. The viewer used to ask for one a second, for ever, whether or not anyone was
+looking, and a click's picture arrived about a quarter of a second later.
+
+- **Seen.** While the Browser view, or a browser pane, is on screen, a new
+  picture arrives as the page changes: up to 30 a second for one view, and 48 a
+  second across every view and pane together. The picture that follows a click,
+  a key or a scroll is sent as soon as the page has drawn it. On the machine
+  this was measured on, the server has it 5 to 20 ms after the action has
+  returned; before, the viewer waited 120 to 220 ms on purpose and then a
+  65 to 85 ms capture.
+- **Not seen.** With the view hidden, the browser tab in the background, the
+  window minimized, a pane scrolled out of the window, or a pane in a workspace
+  tab that is not the active one, nothing is asked for. A pane that is on the
+  active tab but out of view still reports its title, address and any page
+  prompt every three seconds, and no picture is taken for that. Coming back
+  into view brings a current picture at once.
+- **Still.** A page that is not changing sends no picture at all, seen or not.
+
+This is remote interaction, not a native browser DOM exposed to the viewer's
+assistive technology. Agents can use `/content` for text. Keyboard Tab moves
+through the workspace interface; the Send field, Tab, and Enter buttons
+interact with page inputs.
+
+How it works, for anyone changing it. The page keeps one request waiting on the
+server for the next picture (up to half a second), so a change is delivered as
+it happens and a still page costs one small request per wait. While such a
+request has arrived in the last second and a half, the server has Chrome push a
+picture each time the page repaints (`Page.startScreencast`); when none has,
+the stream is stopped, whether or not the viewer said goodbye. Chrome sends its
+next picture only once the last one is acknowledged (measured: about 1.05
+pictures for each acknowledgement once running), and the server holds each
+acknowledgement to one pane period and one all-panes period, which is what
+keeps both ceilings. A pushed picture can have been taken at any moment,
+including while the viewport changes, so it is accepted only if its own pixel
+size is the viewport's; a picture taken on request still runs inside the
+session queue, where it never meets a resize. The viewer's request is
+`GET /snapshot?watch=1&since=<seq>&wait=<ms>` while seen (the answer carries
+`changed`, `seq`, and the picture only when it is new) and `?watch=0` while not.
+Without `watch` nothing changes for an agent: a picture is taken for it there
+and then. An agent's `observe` is its own capture; it neither starts the stream
+nor waits behind a viewer's pictures, and an agent at work is never taken for a
+viewer. At most four viewer requests wait at the same time (the same share of a
+browser's six connections per site that terminal streams allow); a fifth is
+answered at once, or takes a picture if it has none yet, and asks again shortly.
+
+`tests/browser-picture-rate.test.cjs` (in `npm test`) checks all of this against
+the running app: pictures a second while seen against while the tab is hidden,
+scrolled out of view, in another workspace tab or with the view hidden; nothing
+sent for a still page; the two ceilings; and an agent's observation with and
+without a viewer.
 
 Localhost means the terminal server host, not the phone or tablet. HTTP and HTTPS
 are supported; file URLs and embedded URL credentials are rejected.
@@ -161,6 +213,8 @@ saved browser profiles and seamless session persistence are not implemented. No,
 then exercises terminal input, tabs, sharing, revocation, the agent browser,
 hidden-agent navigation, reduced motion, and the phone, tablet, and desktop
 layouts. It captures evidence at 393×852, 820×1180, 1440×900, and 1920×1080.
+`tests/browser-picture-rate.test.cjs` covers the picture rate described under
+"Pictures".
 
 [DESIGN.md](../DESIGN.md) lists the five named motions and the device-specific
 structures.

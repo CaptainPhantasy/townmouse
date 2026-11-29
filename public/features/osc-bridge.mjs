@@ -17,8 +17,13 @@ export function init(T1) {
     const osc52Re = /\x1b\]52;[cCsS];([A-Za-z0-9+\/=]*)\x07/g;
     const osc777Re = /\x1b\]777;([^\x07]*)\x07/g;
 
-    term.write = function (data) {
-      if (typeof data !== 'string') return original(data);
+    // xterm's write(data, callback) calls `callback` once the data is on
+    // screen. The page waits on that to fit the terminal after a resumed
+    // shell's replay. It must be passed on: dropped here (as it was until
+    // 2026-11-29), that wait never ended, so nothing the shell printed after
+    // such a rejoin was shown and the terminal no longer resized.
+    term.write = function (data, callback) {
+      if (typeof data !== 'string') return original(data, callback);
 
       // OSC 52 — set clipboard. Data is base64.
       let m;
@@ -53,7 +58,7 @@ export function init(T1) {
 
       // Strip the sequences from the visible stream.
       const cleaned = data.replace(osc52Re, '').replace(osc777Re, '');
-      return original(cleaned);
+      return original(cleaned, callback);
     };
   });
 }

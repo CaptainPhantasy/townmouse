@@ -44,6 +44,34 @@ jobs:
       - name: Package install gate
         run: npm run test:package
 
+  # No change to what ships may merge without a higher version. The checker
+  # compares what "npm pack" would ship, file by file and by content, with the
+  # newest release tag on the branch this change merges into, and refuses the
+  # change when the version was not raised. It also fails when the files that
+  # hold the version disagree, or when the changelog and the release notes
+  # lack the entry. A change only to tests, workflows or documents outside the
+  # package passes as it is.
+  version:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The comparison needs the release tags and the history that reaches them.
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      # Nothing is installed: the checker reads the files and asks npm what it
+      # would pack.
+      - name: Check the version
+        env:
+          # A pull request is judged against the branch it merges into; a push
+          # to main, against main itself.
+          RELEASE_BASE: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || 'HEAD' }}
+        run: node scripts/check-version.mjs --since-tag "$RELEASE_BASE"
+
   shellcheck:
     runs-on: ubuntu-latest
     steps:

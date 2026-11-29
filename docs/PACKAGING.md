@@ -98,7 +98,9 @@ package:
    or user `CaptainPhantasy`, repository `townmouse`, workflow filename
    `publish.yml`, environment name blank.
 3. From then on, merging a version bump to `main` publishes and releases
-   automatically with provenance. Bump `package.json`, date the changelog, and
+   automatically with provenance. Raise the version with
+   `npm run version:bump <version>` and write the two entries it starts
+   ("Versioning" below), then
    merge; nothing else is needed.
 
 **Interim route while npm refuses the sign-in.** On 2026-11-28 npm refused
@@ -234,6 +236,45 @@ CLI, and data directory is Townmouse.
 - Package version, Git tag, Docker tag, and release notes must agree. If they
   disagree, it is not a release; it is a rumor with a download link.
 
+**Patch, minor or breaking, below 1.0.**
+
+- **Patch** (`0.3.0` to `0.3.1`): a fix. Something a user relies on is repaired
+  and nothing changes for them. A dependency or security update is a patch, and
+  so is a correction to a document inside the package.
+- **Minor** (`0.3.0` to `0.4.0`): anything new, and anything a user must do
+  differently after upgrading: a new capability, command or setting, a changed
+  default, a renamed setting, a removed command. Below 1.0 a breaking change is
+  a minor; say so in the changelog and tell the user what to change, as the
+  0.3.0 entry does for its port.
+- **Major** (`1.0.0`): the first stable release, and after it a breaking change.
+
+**Where the version is written.** By hand, in five files: `package.json`;
+`package-lock.json` and `npm-shrinkwrap.json` (the top of each and its root
+package entry); the sentence "Townmouse is version …" and the newest heading of
+`CHANGELOG.md`; and in `docs/RELEASE_NOTES.md` the newest heading, the line
+"Product version: …" and the `Product:` line of the box at the end. The app
+reports the `package.json` version (`townmouse --version`, `GET /health`), and
+the release workflow tags `main` as `v<version>`.
+
+**No bump, no release.** `scripts/check-version.mjs` is the one check. It runs
+on every pull request to `main`, against the newest `v*` tag there, and in the
+release workflow. It fails when the five files disagree or when the changelog
+and the release notes lack the entry. It refuses a change to **what ships**
+unless the version is higher than the tag's. What ships is every file
+`npm pack` lists, compared by content, plus the `Dockerfile` and
+`.dockerignore`; a change only to tests, workflows or documents outside the
+package (the release notes among them) needs no bump. A merge to `main` that
+breaks the rule fails the release workflow instead of being skipped unnoticed.
+
+```sh
+npm run version:bump 0.3.1     # writes the new version into every place and starts the two entries
+npm run version:check          # passes once every place agrees and both entries are written
+```
+
+`version:bump` dates the entries with today's date unless told otherwise
+(`npm run version:bump 0.3.1 -- --date 2026-12-01`). The entries it starts are
+placeholders, and the check refuses them until they are written.
+
 ## Release gates
 
 1. `npm ci` from a clean checkout.
@@ -299,6 +340,7 @@ None of these are secrets. Shipping around them without saying so would be.
 ## Release checklist
 
 - [ ] Version and changelog updated.
+- [ ] `npm run version:check` passes: the version agrees everywhere and both entries are written.
 - [ ] Clean `npm ci` and `npm test`.
 - [ ] `npm run test:package` green: the packed tarball installs and runs.
 - [ ] Pane UI/attachment/input evidence refreshed.

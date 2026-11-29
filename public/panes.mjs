@@ -3,11 +3,18 @@ import { FitAddon } from '/node_modules/@xterm/addon-fit/lib/addon-fit.mjs';
 import { WebLinksAddon } from '/node_modules/@xterm/addon-web-links/lib/addon-web-links.mjs';
 import { chunkInput } from '/input-chunks.mjs';
 import { decodeClipboardText } from '/clipboard-text.mjs';
+import { currentVersion, loadAppVersion } from '/features/app-version.mjs';
+import { createViewedWatch, createPictureLoop } from '/browser-picture.mjs';
 
 const API_ROOT = '/api/panes';
 const STATE_POLL_MS = 1200;
 const READ_POLL_MS = 180;
-const SNAPSHOT_POLL_MS = 1000;
+// A browser pane a person can see keeps one request waiting on the server for
+// its next picture, for this long at a time. A pane nobody can see asks only
+// for its title, address and page prompt, this often; no picture is taken.
+const SNAPSHOT_WAIT_MS = 500;
+const SNAPSHOT_RETRY_MS = 60;
+const SNAPSHOT_IDLE_MS = 3000;
 const MAX_HISTORY = 120000;
 const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
 
@@ -108,7 +115,10 @@ const MAXIMIZE_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true" fill="none" s
 const RESTORE_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 4v5H4M15 4v5h5M4 15h5v5M20 15h-5v5M9 9h6v6H9z"/></svg>';
 const LOCK_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg>';
 
-let token = '';
+// The page's own key, handed over once by the bootstrap route. It is the
+// owner's: the server takes it for the person's page, and takes the workspace
+// token for an agent, so this page never needs the token an agent holds.
+let ownerKey = '';
 let currentState = null;
 let lastSignature = '';
 let currentTabId = null;
@@ -543,17 +553,28 @@ async function answerPageDialog(action) {
   }
 }
 
-async function api(path, { method = 'GET', body } = {}) {
-  const headers = { 'X-Townmouse-Token': token };
+async function sendAsOwner(path, method, body, signal) {
+  const headers = { 'X-Townmouse-Owner': ownerKey };
   if (body !== undefined) headers['Content-Type'] = 'application/json';
   const response = await fetch(API_ROOT + path, {
     method,
     headers,
     cache: 'no-store',
-    body: body === undefined ? undefined : JSON.stringify(body)
+    body: body === undefined ? undefined : JSON.stringify(body),
+    ...(signal ? { signal } : {})
   });
   let payload = null;
   try { payload = await response.json(); } catch (_) { payload = null; }
+  return { response, payload };
+}
+
+async function api(path, { method = 'GET', body, signal } = {}) {
+  let { response, payload } = await sendAsOwner(path, method, body, signal);
+  // The server did not know the page's key: it restarted and minted a new
+  // one. Renew it once and ask again rather than drawing an agent's view.
+  if (response.status === 403 && payload && payload.code === 'UNKNOWN_KEY') {
+    if (await renewOwnerKey()) ({ response, payload } = await sendAsOwner(path, method, body, signal));
+  }
   if (!response.ok) {
     throw new Error((payload && payload.error) || `Request failed (${response.status}).`);
   }
@@ -643,8 +664,8 @@ function openReaderView() {
 function closeReaderView() {
   if (!els.readerView) return;
   els.readerView.hidden = true;
-  const record = activeTerminalRecord();
-  if (record && record.term) record.term.focus();
+  // The reader had the keyboard; it goes back to the active pane.
+  settleKeyboard(document.activeElement, activeTab());
 }
 
 function syncPaneMods() {
@@ -773,7 +794,7 @@ function paneCountLabel(count) {
 }
 
 async function refresh() {
-  if (!token) return currentState;
+  if (!ownerKey) return currentState;
   if (refreshInFlight) {
     try { await refreshInFlight; } catch (_) { /* previous refresh already reported */ }
   }
@@ -797,6 +818,12 @@ async function refresh() {
 
 function applyState(next, { force = false } = {}) {
   if (!next || !Array.isArray(next.tabs)) return;
+  // A poll that left before a change can arrive after it. An older answer
+  // never replaces a newer one, so a grant just given does not flash back to
+  // Private, and a title does not flicker to what it was.
+  const older = currentState && next.epoch === currentState.epoch &&
+    Number(next.seq) < Number(currentState.seq);
+  if (!force && older) return;
   const previousTabId = currentState && currentState.activeTabId;
   currentState = next;
   updateChrome();
@@ -807,9 +834,6 @@ function applyState(next, { force = false } = {}) {
   if (force || signature !== lastSignature) {
     lastSignature = signature;
     rebuild(tab);
-    if (!navigator.maxTouchPoints && tab) {
-      requestAnimationFrame(() => focusPaneById(effectiveActivePaneId(tab), 'terminal'));
-    }
   } else {
     updatePaneChrome(tab);
   }
@@ -817,9 +841,15 @@ function applyState(next, { force = false } = {}) {
   discardStaleOverlays();
   prunePaneMemory();
   if (els.tabsDialog.open) renderTabsDialog();
-  if (tab) document.title = `${tab.title} — Panes`;
-  else document.title = 'Panes — Townmouse';
+  updateDocumentTitle(tab);
   if (previousTabId && tab && previousTabId !== tab.id) logStatus(`Switched to ${tab.title}.`);
+}
+
+function updateDocumentTitle(tab) {
+  // The version rides in the title, so the window itself says what is running.
+  const version = currentVersion();
+  if (tab) document.title = `${tab.title} — Panes${version ? ` · Townmouse ${version}` : ''}`;
+  else document.title = `Panes — Townmouse${version ? ` ${version}` : ''}`;
 }
 
 function updateChrome() {
@@ -846,14 +876,20 @@ function renderTabStrip() {
   list.setAttribute('aria-label', 'Workspace tabs');
   for (const tab of tabs) {
     const active = tab.id === currentState.activeTabId;
+    // An ask waiting in a tab the person is not looking at is marked here, so
+    // it is not left waiting unseen.
+    const waiting = tab.panes.some((pane) => pane.accessRequest);
     const item = document.createElement('div');
-    item.className = 'tabstrip-item' + (active ? ' is-active' : '');
+    item.className = 'tabstrip-item' + (active ? ' is-active' : '') + (waiting ? ' has-ask' : '');
     item.dataset.createdBy = tab.createdBy || 'human';
     const button = document.createElement('button');
     button.type = 'button';
     button.className = 'tabstrip-tab' + (active ? ' is-active' : '') + (tab.createdBy === 'agent' ? ' agent-tab' : '');
     button.textContent = tab.title;
-    if (tab.createdBy === 'agent') button.title = `${tab.title} — created by an agent`;
+    const hint = waiting
+      ? `${tab.title} — an agent is waiting for your answer`
+      : (tab.createdBy === 'agent' ? `${tab.title} — created by an agent` : '');
+    if (hint) button.title = hint;
     button.setAttribute('role', 'tab');
     button.setAttribute('aria-selected', active ? 'true' : 'false');
     button.setAttribute('aria-controls', 'pane-grid');
@@ -1021,9 +1057,12 @@ function applyPaneLayout(tab) {
 }
 
 function rebuild(tab) {
+  // A rebuild can move nodes (a pane is added ahead of others, a tab is left),
+  // and moving the node someone is typing in takes the keyboard away. Where the
+  // keyboard was is kept, and given back below.
+  const keyboard = document.activeElement;
   const nextTabId = tab ? tab.id : null;
   const panes = tab ? tab.panes : [];
-  const nextIds = new Set(panes.map((pane) => pane.id));
 
   if (nextTabId !== currentTabId) {
     // A tab switch is the one time terminals are discarded outright; their
@@ -1052,21 +1091,140 @@ function rebuild(tab) {
     els.grid.hidden = true;
     els.emptyState.hidden = false;
     updateEmptyState(tab);
+    settleKeyboard(keyboard, tab);
     return;
   }
   els.grid.hidden = false;
   els.emptyState.hidden = true;
-  for (const pane of panes) {
+  panes.forEach((pane, index) => {
     const existing = records.get(pane.id);
     const node = existing
       ? existing.root
       : (pane.kind === 'browser' ? createBrowserPane(pane) : createTerminalPane(pane));
-    // Appending an existing node only reorders it; its xterm DOM lives on.
-    els.grid.append(node);
-  }
+    // A pane that is already in its place is left where it is: its xterm DOM
+    // lives on, and so does whatever has the keyboard inside it. A new pane, or
+    // one that changed position, is put at its place.
+    if (els.grid.children[index] !== node) els.grid.insertBefore(node, els.grid.children[index] || null);
+  });
   updatePaneChrome(tab);
   applyPaneLayout(tab);
   syncMaximizeButtons();
+  settleKeyboard(keyboard, tab);
+}
+
+// ─── The keyboard ──────────────────────────────────────────────────────────
+// The rules, in one place.
+//
+// 1. The keyboard goes where the person puts it, or where one of their actions
+//    says: "Add browser pane" to the new pane's address box, the Keyboard button
+//    to the active pane, Alt+Arrow to the next pane. Until such an action has
+//    placed it, nothing else moves it.
+// 2. A rebuild of the panes never moves it. If what had it is still in the
+//    document, it gets it back; if it has nowhere to live (its pane closed, its
+//    tab was left), the active pane's typing target takes it.
+// 3. A sheet, the reader or a page prompt has the keyboard while it is open:
+//    nothing takes it from them, and a sheet hands it back to the pane the
+//    person was in when they close it.
+// 4. Nothing moves the keyboard on a touch screen on its own: focusing a box
+//    there raises the soft keyboard.
+//
+// Before this, the rebuild focused the active pane from a later frame, so it
+// could take the keyboard from the address box a person had just been given,
+// and from an open sheet.
+
+// The last place inside the panes that had the keyboard.
+let lastPaneFocus = null;
+// The one terminal that is to take the keyboard once it is mounted; a newer
+// request replaces an older one, and only if the keyboard has not moved since.
+let keyboardWaitsFor = null;
+// An action has said where the keyboard goes next and is getting there (adding
+// a pane takes the server a moment). Until it has, nothing else moves it, so
+// nothing typed in the meantime can run in a terminal. The value says which
+// kind of pane is coming.
+let keyboardSpokenFor = '';
+// Keys typed while a browser pane is being added, kept for its address box: a
+// fast typist must not lose the start of the address.
+let keysForNewPane = '';
+// A person is closing a sheet on purpose (Escape, or a pointer on its close
+// control). A sheet can also be closed by a stray Space or Enter, which presses
+// the control that has the keyboard; then the keyboard stays where the browser
+// puts it and the rest of what is typed reaches no terminal.
+let keyboardReturns = false;
+
+function overlayOpen() {
+  return [els.tabsDialog, els.menuDialog, els.shortcutsDialog, els.closeConfirm].some((dialog) => dialog && dialog.open)
+    || !els.readerView.hidden
+    || !els.pageDialog.hidden
+    || !els.browserControl.hidden
+    || !els.contextMenu.hidden
+    || !els.browserContextMenu.hidden;
+}
+
+// Where the keyboard may stay when the panes are rebuilt.
+function keepsKeyboard(element) {
+  return Boolean(element && element.closest('.pane, dialog, .reader-view, .page-dialog, .context-menu'));
+}
+
+function settleKeyboard(previously, tab) {
+  if (navigator.maxTouchPoints || overlayOpen() || keyboardSpokenFor) return;
+  if (previously && previously.isConnected && keepsKeyboard(previously)) {
+    if (document.activeElement === previously) return;
+    previously.focus({ preventScroll: true });
+    if (document.activeElement === previously) return;
+  }
+  const record = records.get(effectiveActivePaneId(tab));
+  if (record) {
+    focusPaneById(record.id, record.kind === 'browser' ? 'type' : 'terminal');
+  } else if (!els.emptyState.hidden) {
+    // The tab is empty: the way on is the first thing the empty state offers.
+    els.emptyAddTerminal.focus({ preventScroll: true });
+  }
+}
+
+// A sheet that a person closed had the keyboard; give it back to where the
+// person was in the panes.
+function returnKeyboardToPanes() {
+  if (!keyboardReturns) return;
+  keyboardReturns = false;
+  if (navigator.maxTouchPoints || overlayOpen() || keyboardSpokenFor) return;
+  const focused = document.activeElement;
+  if (focused && focused !== document.body && focused.closest('.pane')) return;
+  if (lastPaneFocus && lastPaneFocus.isConnected) lastPaneFocus.focus({ preventScroll: true });
+}
+
+document.addEventListener('focusin', (event) => {
+  const element = event.target;
+  if (element instanceof Element && element.closest('.pane')) lastPaneFocus = element;
+}, true);
+
+function takesText(element) {
+  return element instanceof HTMLElement
+    && (element.isContentEditable || element.tagName === 'INPUT' || element.tagName === 'TEXTAREA');
+}
+
+// Typed in the moment between choosing "Add browser pane" and its box having
+// the keyboard: kept for the box. Keys typed into anything that can take text
+// are not ours to keep, and a composed key cannot be kept.
+document.addEventListener('keydown', (event) => {
+  if (keyboardSpokenFor !== 'browser' || event.defaultPrevented) return;
+  if (event.metaKey || event.ctrlKey || event.altKey || event.isComposing) return;
+  if (takesText(event.target)) return;
+  if (event.key.length === 1) keysForNewPane += event.key;
+  else if (event.key === 'Backspace') keysForNewPane = keysForNewPane.slice(0, -1);
+  else if (event.key === 'Enter') keysForNewPane += '\n';
+  else return;
+  event.preventDefault();
+}, { capture: true });
+
+// The new browser pane's address box has the keyboard: it gets what was typed
+// while it was being made, and Enter sends it if Enter was typed too.
+function giveNewPaneItsKeys(record) {
+  const typed = keysForNewPane;
+  keysForNewPane = '';
+  if (!typed || !record || record.disposed || record.kind !== 'browser') return;
+  record.addressInput.value = typed.replace(/\n$/, '');
+  record.addressInput.dispatchEvent(new Event('input', { bubbles: true }));
+  if (typed.endsWith('\n')) record.addressForm.requestSubmit();
 }
 
 // Maximize/restore is available both from Alt+M and from a visible control in
@@ -1120,6 +1278,177 @@ function formatAge(ms) {
   return `${Math.round(hours / 24)}d`;
 }
 
+// ─── Agent access ──────────────────────────────────────────────────────────
+//
+// The answer to the only question that matters about a pane: what can an
+// agent do in it? Each of the owner's panes says so in its header, and the
+// same control changes it: Private, View only, Allow control, which are the
+// terminal surface's three levels in its own words. An agent's pane carries
+// its "agent" badge instead and needs no control. When an agent asks for
+// access, the ask docks under the header of the pane it is about and pushes
+// that pane's content down; nothing is drawn over a live pane.
+
+const ACCESS_LEVELS = ['private', 'view', 'control'];
+const ACCESS_LABEL = { private: 'Private', view: 'View only', control: 'Allow control' };
+
+function accessLevelOf(pane) {
+  const level = pane && pane.agentAccess && pane.agentAccess.level;
+  return ACCESS_LABEL[level] ? level : 'private';
+}
+
+function attachPaneAccess(root, record, pane) {
+  root.dataset.agentAccess = accessLevelOf(pane);
+  if (pane.createdBy === 'agent') return;
+  const header = root.querySelector('.pane-header');
+  if (!header) return;
+  const label = document.createElement('label');
+  label.className = 'pane-access';
+  const caption = document.createElement('span');
+  caption.className = 'pane-access-label';
+  caption.setAttribute('aria-hidden', 'true');
+  caption.textContent = 'Agent access';
+  const select = document.createElement('select');
+  select.className = 'pane-access-select';
+  select.setAttribute('aria-label', 'Agent access');
+  select.title = 'What an agent may do in this pane';
+  for (const level of ACCESS_LEVELS) {
+    const option = document.createElement('option');
+    option.value = level;
+    option.textContent = ACCESS_LABEL[level];
+    select.append(option);
+  }
+  select.value = accessLevelOf(pane);
+  select.addEventListener('change', () => { void setPaneAccess(record, select.value); });
+  label.append(caption, select);
+  header.insertBefore(label, root.querySelector('.pane-maximize'));
+
+  const ask = document.createElement('div');
+  ask.className = 'pane-ask';
+  ask.setAttribute('role', 'region');
+  ask.setAttribute('aria-label', 'Agent access request');
+  ask.hidden = true;
+  root.insertBefore(ask, root.querySelector('.pane-body'));
+  record.accessSelect = select;
+  record.askEl = ask;
+}
+
+// The header says one level in both of its ways at once: the word in the
+// control and the tone around it never disagree.
+function showPaneAccess(record, level) {
+  if (record.root.dataset.agentAccess !== level) record.root.dataset.agentAccess = level;
+  if (record.accessSelect && record.accessSelect.value !== level) record.accessSelect.value = level;
+}
+
+function syncPaneAccess(record, pane) {
+  // While the person is choosing in the control, or a change of theirs is on
+  // its way, the header keeps saying what it said: a poll arriving then must
+  // neither pull the control back nor recolour it under them.
+  const held = record.accessBusy || document.activeElement === record.accessSelect;
+  if (!held) showPaneAccess(record, accessLevelOf(pane));
+  renderPaneAsk(record, pane);
+}
+
+// A change the page itself made has landed: the header shows what the server
+// says now. Focus does not hold it back here, because an answer given on the
+// ask strip moves the focus onto the control as the strip goes.
+function settlePaneAccess(record) {
+  record.accessBusy = false;
+  let pane = null;
+  for (const tab of (currentState && currentState.tabs) || []) {
+    pane = (tab.panes || []).find((candidate) => candidate.id === record.id);
+    if (pane) break;
+  }
+  showPaneAccess(record, pane ? accessLevelOf(pane) : record.root.dataset.agentAccess);
+}
+
+async function setPaneAccess(record, level) {
+  record.accessBusy = true;
+  try {
+    applyState(await api(`/panes/${record.id}/permission`, { method: 'POST', body: { permission: level } }));
+    const said = level === 'private' ? 'Sharing revoked. Agents can no longer reach this pane.'
+      : `Agents can now ${level === 'view' ? 'look at' : 'control'} this pane.`;
+    showNotice(said, 'info', 3200);
+    logStatus(said);
+  } catch (error) {
+    showNotice(error.message || 'Could not change what an agent may do.', 'error');
+  } finally {
+    settlePaneAccess(record);
+  }
+}
+
+// An ask is redrawn only when it is a different ask, so a poll arriving while
+// the person is reading it does not rebuild the buttons under their finger.
+function renderPaneAsk(record, pane) {
+  const ask = record.askEl;
+  if (!ask) return;
+  const request = pane.accessRequest || null;
+  const signature = request ? `${request.at}:${request.level}` : '';
+  if (signature === record.askRendered) return;
+  const heldFocus = ask.contains(document.activeElement);
+  record.askRendered = signature;
+  ask.replaceChildren();
+  if (!request) {
+    ask.hidden = true;
+    if (heldFocus && record.accessSelect) record.accessSelect.focus();
+    return;
+  }
+  const text = document.createElement('p');
+  text.className = 'pane-ask-text';
+  const lead = document.createElement('strong');
+  lead.textContent = `An agent asks for ${request.label}.`;
+  text.append(lead, request.message ? ` ${request.message}` : '');
+  const actions = document.createElement('div');
+  actions.className = 'pane-ask-actions';
+  const answer = (label, value, primary) => {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'btn' + (primary ? ' btn-primary' : value === 'decline' ? ' btn-quiet' : '');
+    button.textContent = label;
+    button.addEventListener('click', () => {
+      // A second press while the answer is on its way does nothing. The
+      // buttons are not disabled for it: a disabled button drops the
+      // keyboard focus, and the focus is about to move to the control.
+      if (record.askBusy) return;
+      record.askBusy = true;
+      void answerPaneAsk(record, value);
+    });
+    return button;
+  };
+  // Least to most, the order of the levels themselves; the answer to the ask
+  // is the primary control on the right, where this surface puts it.
+  actions.append(answer('Not now', 'decline'));
+  if (request.level === 'control') actions.append(answer(ACCESS_LABEL.view, 'view'));
+  actions.append(answer(ACCESS_LABEL[request.level], request.level, true));
+  ask.append(text, actions);
+  ask.hidden = false;
+  logStatus(`An agent asks for ${request.label} on ${record.titleEl.textContent}.`);
+}
+
+async function answerPaneAsk(record, value) {
+  try {
+    if (value === 'decline') {
+      await api(`/panes/${record.id}/request-access`, { method: 'DELETE' });
+      await refresh();
+      const said = 'Told the agent not now. What an agent may do is unchanged.';
+      showNotice(said, 'info', 3200);
+      logStatus(said);
+      return;
+    }
+    record.accessBusy = true;
+    applyState(await api(`/panes/${record.id}/permission`, { method: 'POST', body: { permission: value } }));
+    const said = `Agents can now ${value === 'view' ? 'look at' : 'control'} this pane.`;
+    showNotice(said, 'info', 3200);
+    logStatus(said);
+  } catch (error) {
+    showNotice(error.message || 'Could not answer the agent.', 'error');
+    record.askRendered = '';
+    await refresh();
+  } finally {
+    record.askBusy = false;
+    settlePaneAccess(record);
+  }
+}
+
 function updatePaneChrome(tab) {
   if (!tab) { updateBackButton(); updateKeybar(); updateHostContext(); return; }
   const activeId = effectiveActivePaneId(tab);
@@ -1131,6 +1460,7 @@ function updatePaneChrome(tab) {
     if (record.titleEl.textContent !== title) record.titleEl.textContent = title;
     record.titleEl.title = title;
     record.closeButton.setAttribute('aria-label', `Close ${pane.kind} pane ${title}`);
+    syncPaneAccess(record, pane);
     if (record.kind === 'terminal') {
       const status = pane.status === 'exited' ? 'exited' : 'running';
       if (record.root.dataset.status !== status) record.root.dataset.status = status;
@@ -1154,8 +1484,8 @@ function updatePaneChrome(tab) {
         : `Program: ${status}. The agent has not reported a status.`) + commandText;
     } else {
       if (record.kindEl.textContent !== 'Browser') record.kindEl.textContent = 'Browser';
-      if (pane.url && !record.addressDirty && document.activeElement !== record.addressInput && record.addressInput.value !== pane.url) {
-        record.addressInput.value = pane.url;
+      if (pane.url && !record.addressDirty && document.activeElement !== record.addressInput && record.addressInput.value !== addressBoxText(pane.url)) {
+        record.addressInput.value = addressBoxText(pane.url);
       }
       record.currentUrl = pane.url || record.currentUrl;
     }
@@ -1268,7 +1598,8 @@ function disposeRecord(record, { keepInput = false } = {}) {
     if (pump.inputTimer) { clearTimeout(pump.inputTimer); pump.inputTimer = 0; }
     inputPumps.delete(record.id);
   }
-  if (record.snapshotTimer) { clearTimeout(record.snapshotTimer); record.snapshotTimer = 0; }
+  if (record.viewWatch) { record.viewWatch.stop(); record.viewWatch = null; }
+  if (record.pictures) { record.pictures.stop(); record.pictures = null; }
   if (record.wheelTimer) { clearTimeout(record.wheelTimer); record.wheelTimer = 0; }
   if (record.fitFrame) { cancelAnimationFrame(record.fitFrame); record.fitFrame = 0; }
   if (record.resizeObserver) {
@@ -1318,6 +1649,13 @@ function createTerminalPane(pane) {
     streamController: null,
     offset: cursors.get(pane.id) || 0,
     lastResize: '',
+    // The widest the shell has been; what it printed was laid out for it.
+    maxCols: Number(pane.maxCols) || 0,
+    // Set while the terminal shows the shell's own width (see "A terminal that
+    // opened at the shell's width").
+    opensWide: false,
+    parsedOffset: cursors.get(pane.id) || 0,
+    fitAfterOffset: null,
     exited: false,
     pendingStart: pane.status === 'starting',
     starting: false,
@@ -1331,6 +1669,7 @@ function createTerminalPane(pane) {
   root.addEventListener('focusin', () => { void setActivePane(pane.id); });
   record.closeButton.addEventListener('click', () => { requestClose('pane', pane.id, record.titleEl.textContent); });
   records.set(pane.id, record);
+  attachPaneAccess(root, record, pane);
   wireDrop(root, pane.id);
   wirePaneReorder(root, pane.id);
   wirePaneContext(root, record);
@@ -1379,6 +1718,15 @@ function mountTerminal(record) {
   }
   record.term = term;
   record.fit = fit;
+  // A shell the server started on its own begins at 100 columns, and a phone
+  // shows about 60: what such a shell has printed was laid out for a width
+  // wider than the pane. A line as wide as the shell wraps in a narrower grid,
+  // and what follows it lands a row off. That is the mark zsh prints in front
+  // of a prompt, left behind as a block at the top of the pane. So the terminal
+  // opens at the shell's width and is fitted to the pane only once the shell
+  // has been given the pane's size and all that was printed before is in (see
+  // "A terminal that opened at the shell's width"). onResize reports sizes to
+  // the shell; the wide size is never one of them.
   // Terminal copy: Cmd/Ctrl+C with a selection copies; with no selection it
   // still reaches the PTY as SIGINT, matching terminal expectations.
   term.attachCustomKeyEventHandler((event) => {
@@ -1396,11 +1744,22 @@ function mountTerminal(record) {
     if (!record.disposed && data) sendTerminalInput(record, data);
   });
   term.onResize(({ cols, rows }) => {
-    if (!record.disposed) sendTerminalResize(record, cols, rows);
+    if (!record.disposed && !record.opensWide) sendTerminalResize(record, cols, rows);
   });
+  handKeyboardToTerminal(record);
   const history = histories.get(record.id);
   requestAnimationFrame(() => {
     if (record.disposed || !record.term) return;
+    // The pane's room, with the font size set (applyFontSize below has run).
+    const room = record.fit.proposeDimensions();
+    record.opensWide = !record.pendingStart && Boolean(room) && record.maxCols > room.cols;
+    if (record.opensWide) {
+      term.resize(record.maxCols, room.rows);
+      if (history) writeTerminalOutput(record, history, record.offset);
+      void startTerminalStream(record);
+      fitToPaneWhenCaughtUp(record, room);
+      return;
+    }
     // Fit before replaying or spawning: the first prompt and the local history
     // must be laid out at the pane's real width, not xterm's default grid.
     safeFit(record);
@@ -1456,8 +1815,67 @@ async function startPendingTerminal(record) {
   }
 }
 
+// ─── The keyboard and a terminal that is still being mounted ───────────────
+
+// A terminal that was asked for the keyboard before it was mounted takes it
+// now, unless the keyboard has moved elsewhere since or a sheet has it.
+function handKeyboardToTerminal(record) {
+  const waiting = keyboardWaitsFor;
+  if (!waiting || waiting.paneId !== record.id || !record.term) return;
+  keyboardWaitsFor = null;
+  if (!overlayOpen() && document.activeElement === waiting.was) record.term.focus();
+}
+
+// ─── A terminal that opened at the shell's width ───────────────────────────
+// The pane's size is sent at once. The server answers with the point in the
+// output from which on the shell writes for that size. Until everything up to
+// that point has not only arrived but been parsed, the terminal stays at the
+// shell's width; then it is fitted to the pane, and the terminal reflows, as it
+// does when a window narrows.
+
+function fitToPaneWhenCaughtUp(record, room) {
+  // The fit will report this same size; it need not be sent twice.
+  record.lastResize = `${room.cols}x${room.rows}`;
+  api(`/panes/${record.id}/resize`, { method: 'POST', body: { cols: room.cols, rows: room.rows } })
+    .then((size) => {
+      if (record.disposed) return;
+      record.fitAfterOffset = Number.isFinite(Number(size && size.offset)) ? Number(size.offset) : record.parsedOffset;
+      fitWhenCaughtUp(record);
+    })
+    .catch(() => {
+      // The shell was not told. The pane must not stay wider than its room: fit
+      // now, and the fit sends the size again.
+      record.lastResize = '';
+      if (record.disposed) return;
+      record.fitAfterOffset = record.parsedOffset;
+      fitWhenCaughtUp(record);
+    });
+}
+
+// Output for a terminal that opened wide is parsed at that width. Each piece
+// says when it is parsed, and the piece that reaches the point the server named
+// fits the terminal to the pane.
+function writeTerminalOutput(record, data, offset) {
+  offset = Number.isFinite(offset) ? offset : record.parsedOffset;
+  if (!record.opensWide) {
+    record.term.write(data);
+    return;
+  }
+  record.term.write(data, () => {
+    record.parsedOffset = offset;
+    fitWhenCaughtUp(record);
+  });
+}
+
+function fitWhenCaughtUp(record) {
+  if (record.disposed || !record.term || !record.opensWide) return;
+  if (record.fitAfterOffset === null || record.parsedOffset < record.fitAfterOffset) return;
+  record.opensWide = false;
+  safeFit(record);
+}
+
 function safeFit(record) {
-  if (record.disposed || !record.fit || !record.term) return;
+  if (record.disposed || !record.fit || !record.term || record.opensWide) return;
   const rect = record.host.getBoundingClientRect();
   if (rect.width < 24 || rect.height < 24) return;
   try { record.fit.fit(); } catch (_) { /* layout not ready yet */ }
@@ -1519,7 +1937,7 @@ async function startTerminalStream(record) {
   record.streamController = controller;
   try {
     const response = await fetch(`/api/panes/panes/${record.id}/stream?since=${record.offset || 0}`, {
-      headers: { 'X-Townmouse-Token': token },
+      headers: { 'X-Townmouse-Owner': ownerKey },
       signal: controller.signal,
       cache: 'no-store'
     });
@@ -1541,7 +1959,7 @@ async function startTerminalStream(record) {
         try { payload = JSON.parse(line.slice(6)); } catch (_) { continue; }
         if (!record.term || record.disposed) continue;
         if (payload.data) {
-          record.term.write(payload.data);
+          writeTerminalOutput(record, payload.data, Number(payload.offset));
           rememberOutput(record.id, payload.data);
         }
         if (Number.isFinite(Number(payload.offset))) {
@@ -1566,7 +1984,7 @@ function startTerminalRead(record) {
       const payload = await api(`/panes/${record.id}/read?since=${record.offset || 0}`);
       if (record.disposed || !record.term) return;
       if (payload && payload.data) {
-        record.term.write(payload.data);
+        writeTerminalOutput(record, payload.data, Number(payload.offset));
         rememberOutput(record.id, payload.data);
       }
       const nextOffset = Number(payload && payload.offset);
@@ -1600,6 +2018,13 @@ function markTerminalExited(record) {
 function rememberOutput(paneId, data) {
   const value = (histories.get(paneId) || '') + data;
   histories.set(paneId, value.length > MAX_HISTORY ? value.slice(-MAX_HISTORY) : value);
+}
+
+// What the address box shows for a page. A pane that shows no page yet shows
+// an empty box, never "about:blank": text typed into that made an address that
+// could not open ("abouexample.comt:blank", "Invalid URL").
+function addressBoxText(url) {
+  return url && url !== 'about:blank' ? url : '';
 }
 
 function createBrowserPane(pane) {
@@ -1659,10 +2084,10 @@ function createBrowserPane(pane) {
     height: 800,
     currentUrl: pane.url || '',
     addressDirty: false,
-    lastImage: '',
-    snapshotBusy: false,
-    snapshotWanted: false,
-    snapshotTimer: 0,
+    // Whether a person can see this pane right now, and its picture stream.
+    viewed: false,
+    pictures: null,
+    viewWatch: null,
     wheelDelta: 0,
     wheelDeltaX: 0,
     wheelTimer: 0,
@@ -1678,7 +2103,7 @@ function createBrowserPane(pane) {
   record.closeButton.setAttribute('aria-label', `Close browser pane ${pane.title || 'Browser'}`);
   record.maximizeButton = root.querySelector('.pane-maximize');
   record.maximizeButton.addEventListener('click', () => { togglePaneMaximized(pane.id); });
-  record.addressInput.value = pane.url && pane.url !== 'about:blank' ? pane.url : '';
+  record.addressInput.value = addressBoxText(pane.url);
   record.backButton.disabled = true;
   record.forwardButton.disabled = true;
 
@@ -1698,7 +2123,7 @@ function createBrowserPane(pane) {
     window.setTimeout(() => {
       if (record.disposed || !record.addressDirty || document.activeElement === record.addressInput) return;
       record.addressDirty = false;
-      record.addressInput.value = record.currentUrl || '';
+      record.addressInput.value = addressBoxText(record.currentUrl);
     }, 250);
   });
   record.typeForm.addEventListener('submit', (event) => {
@@ -1721,6 +2146,8 @@ function createBrowserPane(pane) {
     }
   });
   record.image.addEventListener('keydown', (event) => {
+    // A key with Cmd, Ctrl or Alt is not typed into the page. The browser's zoom
+    // chords are cancelled for the whole surface, wherever the keyboard is.
     if (event.metaKey || event.ctrlKey || event.altKey) return;
     if (event.key.length === 1) {
       event.preventDefault();
@@ -1756,9 +2183,34 @@ function createBrowserPane(pane) {
   record.view.addEventListener('touchend', () => { touchActive = false; }, { passive: true });
 
   records.set(pane.id, record);
+  attachPaneAccess(root, record, pane);
   wireDrop(root, pane.id);
   wirePaneReorder(root, pane.id);
   wireBrowserContext(record);
+  // The pane's picture: fast while a person can see the pane, nothing (only
+  // its title, address and page prompt) while they cannot.
+  record.pictures = createPictureLoop({
+    waitMs: SNAPSHOT_WAIT_MS,
+    retryMs: SNAPSHOT_RETRY_MS,
+    idleMs: SNAPSHOT_IDLE_MS,
+    viewed: () => record.viewed,
+    request: ({ watching, since, waitMs, signal }) => api(
+      `/panes/${record.id}/browser/snapshot${watching ? `?watch=1&since=${since}&wait=${waitMs}` : '?watch=0'}`,
+      { signal }
+    ),
+    apply: (snapshot, fresh) => applySnapshot(record, snapshot, fresh),
+    failure: () => {
+      if (record.disposed) return;
+      record.root.classList.add('is-offline');
+      record.reopenButton.hidden = false;
+    }
+  });
+  record.viewWatch = createViewedWatch(record.view, (viewed) => {
+    record.viewed = viewed;
+    if (record.disposed) return;
+    if (viewed) requestSnapshot(record, 0);
+    else record.pictures.unseen();
+  });
   const resizeBrowser = () => {
     if (record.disposed || !record.root.isConnected) return;
     // Fixed-size mode: the human's viewer never rearranges the page. The image
@@ -1838,43 +2290,16 @@ async function toggleBrowserSizing(record) {
   }
 }
 
+// Ask for the pane's picture soon. While the pane can be seen the request goes
+// out at once (it waits on the server for the picture, so the old pause for a
+// repaint is not needed); while it cannot, after `delay` ms, without a picture.
 function requestSnapshot(record, delay = 0) {
-  if (record.disposed) return;
-  if (record.snapshotBusy) {
-    record.snapshotWanted = true;
-    return;
-  }
-  if (record.snapshotTimer) clearTimeout(record.snapshotTimer);
-  record.snapshotTimer = window.setTimeout(() => {
-    record.snapshotTimer = 0;
-    void pollSnapshot(record);
-  }, Math.max(0, delay));
+  if (record.disposed || !record.pictures) return;
+  record.pictures.ask(delay);
 }
 
-async function pollSnapshot(record) {
-  if (record.disposed || !record.root.isConnected) return;
-  if (record.snapshotBusy) {
-    record.snapshotWanted = true;
-    return;
-  }
-  record.snapshotBusy = true;
-  record.snapshotWanted = false;
-  try {
-    const snapshot = await api(`/panes/${record.id}/browser/snapshot`);
-    if (record.disposed) return;
-    applySnapshot(record, snapshot);
-  } catch (error) {
-    if (!record.disposed) {
-      record.root.classList.add('is-offline');
-      record.reopenButton.hidden = false;
-    }
-  } finally {
-    record.snapshotBusy = false;
-    if (!record.disposed) requestSnapshot(record, record.snapshotWanted ? 120 : SNAPSHOT_POLL_MS);
-  }
-}
-
-function applySnapshot(record, snapshot) {
+// `fresh`: the answer carries a picture the pane has not shown yet.
+function applySnapshot(record, snapshot, fresh = Boolean(snapshot && snapshot.image)) {
   if (!snapshot) return;
   const width = Number(snapshot.width);
   const height = Number(snapshot.height);
@@ -1882,8 +2307,8 @@ function applySnapshot(record, snapshot) {
   if (Number.isFinite(height) && height > 0) record.height = height;
   if (snapshot.url) {
     record.currentUrl = snapshot.url;
-    if (!record.addressDirty && document.activeElement !== record.addressInput && record.addressInput.value !== snapshot.url) {
-      record.addressInput.value = snapshot.url;
+    if (!record.addressDirty && document.activeElement !== record.addressInput && record.addressInput.value !== addressBoxText(snapshot.url)) {
+      record.addressInput.value = addressBoxText(snapshot.url);
     }
   }
   if (snapshot.title) {
@@ -1891,8 +2316,7 @@ function applySnapshot(record, snapshot) {
     record.titleEl.title = snapshot.title;
     record.closeButton.setAttribute('aria-label', `Close browser pane ${snapshot.title}`);
   }
-  if (snapshot.image && snapshot.image !== record.lastImage) {
-    record.lastImage = snapshot.image;
+  if (fresh && snapshot.image) {
     record.image.src = `data:image/jpeg;base64,${snapshot.image}`;
     record.image.alt = snapshot.title ? `Snapshot of ${snapshot.title}` : 'Browser page snapshot';
   }
@@ -1920,8 +2344,10 @@ async function onBrowserImageClick(record, event) {
   if (record.suppressClickUntil && Date.now() < record.suppressClickUntil) return;
   const rect = record.image.getBoundingClientRect();
   if (rect.width <= 0 || rect.height <= 0) return;
-  const width = record.width || record.image.naturalWidth;
-  const height = record.height || record.image.naturalHeight;
+  // The picture on screen is what the person clicked: map against its own
+  // size, not against the size the page may have changed to a moment later.
+  const width = record.image.naturalWidth || record.width;
+  const height = record.image.naturalHeight || record.height;
   if (!width || !height) return;
   const scale = Math.min(rect.width / width, rect.height / height);
   if (!Number.isFinite(scale) || scale <= 0) return;
@@ -1959,8 +2385,19 @@ function queueBrowserScroll(record, deltaY, deltaX = 0) {
 }
 
 function onBrowserWheel(record, event) {
+  // A wheel over the picture is for the page inside, never for the workspace:
+  // the picture does not scroll itself, and neither does the surface behind it.
+  // A pinch never comes this far; the document-wide guard stops it first.
   event.preventDefault();
   queueBrowserScroll(record, event.deltaY, event.deltaX);
+}
+
+// Cmd or Ctrl with these keys is the browser's own zoom: the equals and plus
+// keys, the minus and underscore keys, zero, and the keypad's plus and minus.
+const ZOOM_KEYS = new Set(['+', '=', '-', '_', '0', 'Add', 'Subtract']);
+
+function isZoomKey(event) {
+  return (event.metaKey || event.ctrlKey) && ZOOM_KEYS.has(event.key);
 }
 
 async function browserAction(record, action, extra = {}) {
@@ -1974,7 +2411,7 @@ async function browserAction(record, action, extra = {}) {
     if (updated) {
       if (updated.url) {
         record.currentUrl = updated.url;
-        if (!record.addressDirty && document.activeElement !== record.addressInput) record.addressInput.value = updated.url;
+        if (!record.addressDirty && document.activeElement !== record.addressInput) record.addressInput.value = addressBoxText(updated.url);
       }
       if (updated.title) {
         record.titleEl.textContent = updated.title;
@@ -2027,6 +2464,11 @@ function submitBrowserType(record) {
 }
 
 async function addPane(kind) {
+  // The new pane's box is where the keyboard goes. Until it is there, the
+  // keyboard stays out of every pane: what is typed meanwhile goes nowhere near
+  // a shell, and for a browser pane it is kept for the address box.
+  keyboardSpokenFor = kind;
+  keysForNewPane = '';
   closeSheets();
   try {
     let tabId = currentState && currentState.activeTabId;
@@ -2038,15 +2480,23 @@ async function addPane(kind) {
     const pane = await api(`/tabs/${tabId}/panes`, { method: 'POST', body });
     await refresh();
     if (pane && pane.id) {
-      window.setTimeout(() => {
-        if (kind === 'browser') focusPaneById(pane.id, 'address');
-        else focusPaneById(pane.id, 'terminal');
-      }, 80);
+      // The new pane takes over, and the keyboard goes to it at once: to the
+      // address box of a browser pane, so an address can be typed straight away.
+      // The box takes the keyboard only while its pane is active, and the pane is
+      // made active before the server is told. So no reply and no frame comes
+      // between the two steps: the keyboard cannot be taken from the box.
+      const activated = setActivePane(pane.id);
+      focusPaneById(pane.id, kind === 'browser' ? 'address' : 'terminal');
+      giveNewPaneItsKeys(records.get(pane.id));
+      await activated;
     }
     logStatus(kind === 'browser' ? 'Browser pane added.' : 'Terminal pane added.');
   } catch (error) {
     showNotice(error.message || 'Could not add the pane.', 'error');
     await refresh();
+  } finally {
+    keyboardSpokenFor = '';
+    keysForNewPane = '';
   }
 }
 
@@ -2242,9 +2692,9 @@ function focusPaneById(paneId, mode = 'type') {
       record.term.focus();
       return true;
     }
-    requestAnimationFrame(() => {
-      if (!record.disposed && record.term) record.term.focus();
-    });
+    // The terminal is being mounted and takes the keyboard when it is there
+    // (see handKeyboardToTerminal). The newest request is the one that counts.
+    keyboardWaitsFor = { paneId, was: document.activeElement };
     return true;
   }
   if (record.kind === 'browser') {
@@ -2265,7 +2715,8 @@ function focusActive() {
   const paneId = effectiveActivePaneId(tab);
   const record = records.get(paneId);
   if (!record) {
-    requestAnimationFrame(() => { focusPaneById(paneId); });
+    // The pane is still being built; ask again once it is there.
+    requestAnimationFrame(() => { if (!overlayOpen()) focusPaneById(paneId); });
     return;
   }
   void setActivePane(paneId);
@@ -2464,14 +2915,23 @@ function bindEvents() {
   });
 
   document.querySelectorAll('[data-close]').forEach((button) => {
-    button.addEventListener('click', () => {
+    button.addEventListener('click', (event) => {
       const dialog = button.closest('dialog');
-      if (dialog) dialog.close();
+      if (!dialog) return;
+      // A pointer closed the sheet; Enter or Space on this control did not.
+      // (A click from a keyboard carries no pointer type and no click count.)
+      keyboardReturns = Boolean(event.pointerType) || event.detail > 0;
+      dialog.close();
     });
   });
 
   for (const dialog of [els.tabsDialog, els.menuDialog, els.shortcutsDialog, els.closeConfirm]) {
-    dialog?.addEventListener('close', syncPanelState);
+    dialog?.addEventListener('close', () => {
+      syncPanelState();
+      // The browser puts the keyboard back on the control that opened the sheet;
+      // a person who was typing in a pane goes on typing there.
+      returnKeyboardToPanes();
+    });
   }
   // closeSheets() can dismiss the confirmation programmatically (for example
   // when a page dialog arrives); clear the pending target on every close.
@@ -2494,12 +2954,15 @@ function bindEvents() {
     if (event.target instanceof Element && event.target.closest('.pane')) return;
     event.preventDefault();
     event.stopPropagation();
+    keyboardReturns = true;
     closeSheets();
   }, true);
 
   for (const dialog of [els.tabsDialog, els.menuDialog]) {
     dialog.addEventListener('click', (event) => {
-      if (event.target === dialog) dialog.close();
+      if (event.target !== dialog) return;
+      keyboardReturns = true;
+      dialog.close();
     });
   }
 
@@ -2525,41 +2988,95 @@ function startStatePolling() {
   });
 }
 
+// The bootstrap route answers only a page that arrived by a real navigation
+// (it carries the owner cookie) and asks as a page asks, and hands the page
+// its key for this server run along with the workspace.
+let lastBootstrapError = '';
+// When the server keeps the owner's key from this page, its reason is written
+// for an agent that has wandered here. A person is told what to do instead.
+const OWNER_PAGE_CODES = new Set(['OWNER_PAGE_REQUIRED', 'NOT_FROM_OWNER_PAGE', 'AGENT_TOKEN']);
+const OWNER_PAGE_MESSAGE = 'This page could not show the server that it was opened by you, so it was not given the owner\'s key. Reload the page. If this keeps happening, the browser is too old to identify its own requests: use Chrome 76 or later, Safari 16.4 or later, or Firefox 90 or later.';
+async function fetchBootstrap() {
+  try {
+    const response = await fetch(`${API_ROOT}/bootstrap`, { cache: 'no-store' });
+    const payload = await response.json().catch(() => null);
+    if (!response.ok) {
+      lastBootstrapError = (payload && OWNER_PAGE_CODES.has(payload.code))
+        ? OWNER_PAGE_MESSAGE
+        : (payload && payload.error) || `Workspace bootstrap failed (${response.status}).`;
+      return null;
+    }
+    return payload && payload.ownerKey && payload.state ? payload : null;
+  } catch (error) {
+    lastBootstrapError = error.message || 'Could not reach the workspace.';
+    return null;
+  }
+}
+
+function adoptBootstrap(payload) {
+  ownerKey = payload.ownerKey;
+  let previousEpoch = '';
+  try { previousEpoch = window.sessionStorage.getItem('townmouse.workspaceEpoch') || ''; } catch (_) { /* storage disabled */ }
+  const epoch = payload.state.epoch;
+  applyState(payload.state, { force: true });
+  if (previousEpoch && epoch && previousEpoch !== epoch) {
+    showNotice('Workspace restarted. Layout restored; terminal scrollback and running jobs are gone.', 'info', 9000);
+  }
+  if (epoch) {
+    try { window.sessionStorage.setItem('townmouse.workspaceEpoch', epoch); } catch (_) { /* storage disabled */ }
+  }
+}
+
+// The page key and the owner cookie are minted per server run. After a
+// restart the page holds stale ones. Renew them from the cookie without
+// troubling the person and, if the cookie has gone too, reload the page
+// once, which is what mints a fresh one. A second reload within moments
+// cannot help, so then the person is told instead.
+const RELOAD_GUARD_KEY = 'townmouse.panesReloadAt';
+let renewal = null;
+function renewOwnerKey() {
+  if (!renewal) {
+    renewal = (async () => {
+      const payload = await fetchBootstrap();
+      if (payload) { adoptBootstrap(payload); return true; }
+      let last = 0;
+      try { last = Number(window.sessionStorage.getItem(RELOAD_GUARD_KEY) || 0); } catch (_) { /* storage disabled */ }
+      if (!(Date.now() - last < 15000)) {
+        try { window.sessionStorage.setItem(RELOAD_GUARD_KEY, String(Date.now())); } catch (_) { /* storage disabled */ }
+        window.location.reload();
+        // If a beforeunload handler keeps this document alive, the renewal
+        // must not stay latched forever.
+        await new Promise((resolve) => window.setTimeout(resolve, 5000));
+        return false;
+      }
+      showNotice('Owner session expired. Reload the page to keep working in your panes.', 'error', 0);
+      return false;
+    })().finally(() => { renewal = null; });
+  }
+  return renewal;
+}
+
 async function bootstrap() {
   if (booting) return;
   booting = true;
   els.emptyTitle.textContent = 'Connecting to the workspace';
   els.emptyCopy.textContent = 'Reading tabs and panes.';
   els.emptyActions.hidden = true;
-  try {
-    const response = await fetch(`${API_ROOT}/bootstrap`, { cache: 'no-store' });
-    let payload = null;
-    try { payload = await response.json(); } catch (_) { payload = null; }
-    if (!response.ok) throw new Error((payload && payload.error) || `Workspace bootstrap failed (${response.status}).`);
-    if (!payload || !payload.token) throw new Error('Workspace bootstrap did not return a token.');
-    token = payload.token;
-    const previousEpoch = window.sessionStorage.getItem('townmouse.workspaceEpoch');
-    const epoch = payload.state && payload.state.epoch;
-    applyState(payload.state, { force: true });
-    clearTimeout(noticeTimer);
-    els.notice.hidden = true;
-    if (previousEpoch && epoch && previousEpoch !== epoch) {
-      showNotice('Workspace restarted. Layout restored; terminal scrollback and running jobs are gone.', 'info', 9000);
-    }
-    if (epoch) {
-      try { window.sessionStorage.setItem('townmouse.workspaceEpoch', epoch); } catch (_) { /* storage disabled */ }
-    }
-    logStatus('Workspace ready.');
-  } catch (error) {
-    token = '';
+  const payload = await fetchBootstrap();
+  if (!payload) {
+    ownerKey = '';
     booting = false;
     els.emptyTitle.textContent = 'Workspace unavailable';
     els.emptyCopy.textContent = 'Waiting for the local server. Retrying.';
     els.emptyActions.hidden = true;
-    showNotice(error.message || 'Could not reach the workspace. Retrying.', 'error', 0);
+    showNotice(lastBootstrapError || 'Could not reach the workspace. Retrying.', 'error', 0);
     window.setTimeout(() => { void bootstrap(); }, 1800);
     return;
   }
+  adoptBootstrap(payload);
+  clearTimeout(noticeTimer);
+  els.notice.hidden = true;
+  logStatus('Workspace ready.');
   booting = false;
   startStatePolling();
 }
@@ -2618,8 +3135,49 @@ window.addEventListener('resize', () => {
   });
 });
 
+// The workspace is an application, not a document: a pinch must not zoom it,
+// wherever the pointer is. Chrome reports a trackpad pinch as a wheel event with
+// Control held, Safari as a gesture event. Listening here, first and for the
+// whole document, covers a terminal, a browser pane's picture, the sheets and
+// the bars alike: none of them is ever asked to tell a pinch from a scroll, and
+// a terminal never sees one as a scroll. A wheel without Control is a scroll
+// and is left to what is under the pointer.
+for (const type of ['wheel', 'gesturestart', 'gesturechange']) {
+  document.addEventListener(type, (event) => {
+    if (type !== 'wheel' || event.ctrlKey) {
+      event.preventDefault();
+      event.stopPropagation();
+    }
+  }, { capture: true, passive: false });
+}
+
+// The keyboard must not zoom it either. Cmd or Ctrl with +, − or 0 is the
+// browser's own zoom; here it throws the whole layout off. It is cancelled
+// wherever the keyboard is: on a terminal, a picture, in an address box, in a
+// sheet. Before, only the picture itself was guarded, so the same keys zoomed
+// the workspace from the address box that "Add browser pane" had just focused.
+document.addEventListener('keydown', (event) => {
+  if (isZoomKey(event)) event.preventDefault();
+}, { capture: true });
+
+// Text is typed where the keyboard is, nowhere else. A tool can ask the browser
+// to insert text without key events; the browser then aims it at whatever it
+// edited last, which on this surface can be a terminal that handed the keyboard
+// to an open sheet. Such an event is cancelled unless its target can take text.
+// A keyboard never produces it on anything else, so typing is not touched. Text
+// aimed that way while a browser pane is being added is kept for its address
+// box, like keys typed in that moment.
+document.addEventListener('beforeinput', (event) => {
+  if (takesText(event.target)) return;
+  if (keyboardSpokenFor === 'browser' && event.inputType === 'insertText' && typeof event.data === 'string') {
+    keysForNewPane += event.data;
+  }
+  event.preventDefault();
+}, { capture: true });
+
 buildPaneKeybar();
 bindEvents();
+void loadAppVersion().then((version) => { if (version) updateDocumentTitle(activeTab()); });
 void bootstrap();
 
 

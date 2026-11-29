@@ -191,7 +191,8 @@ const waitForPicture = (page, mark, timeout = 20000) => page.waitForFunction(
     fixture = await startFixtureServer();
     app = startApp();
     await waitForHealth();
-    const { token } = (await request('GET', '/api/panes/bootstrap')).body;
+    // The agents' key, where the app keeps it for every agent on this machine.
+    const token = fs.readFileSync(path.join(os.homedir(), '.townmouse', 'pane-token'), 'utf8').trim();
     const animated = `${FIXTURE_BASE}/animated`;
     const still = `${FIXTURE_BASE}/still`;
 

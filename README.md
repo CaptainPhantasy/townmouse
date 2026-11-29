@@ -403,24 +403,26 @@ before is listed as if it were still running.
 
 ### For an agent (Or: the same list, the same actions)
 
-The shells in the terminal row answer under `/api/sessions` with the same
-workspace token as the pane API, and in the command-line tool as
-`panes session`:
+The shells agents start in the terminal row answer under `/api/sessions` with
+the same workspace token as the pane API, and in the command-line tool as
+`panes session`. A shell belongs to whoever started it: these commands reach
+the shells agents started, `session list` shows those and only counts yours,
+and an agent cannot rename, show or close a shell you started.
 
 ```bash
 "$TOWNMOUSE_PANES_CLI" session list
 "$TOWNMOUSE_PANES_CLI" session create --name build --cwd ~/code/app
-"$TOWNMOUSE_PANES_CLI" session rename "Shell 3" --name tests
-"$TOWNMOUSE_PANES_CLI" session activate build    # only when the owner asked to see it
+"$TOWNMOUSE_PANES_CLI" session rename build --name tests
+"$TOWNMOUSE_PANES_CLI" session activate tests    # only when the owner asked to see it
 "$TOWNMOUSE_PANES_CLI" session close tests
 ```
 
 A session is named by its name, its id, or the first eight or more characters
-of its id. Creating and renaming leave the shell the owner is looking at
-alone, and the owner sees each change in the row at once. `activate` is the
-one action that moves the owner's view: every open Townmouse terminal window
-shows that shell. Close the shells you start. They do not go away on their
-own.
+of its id, among the shells in `session list`. Creating and renaming leave the
+shell the owner is looking at alone, and the owner sees each change in the row
+at once. `activate` is the one action that moves the owner's view: every open
+Townmouse terminal window shows that shell. Close the shells you start. They
+do not go away on their own.
 
 ## The single-browser workspace (Or: The compatibility wing)
 
@@ -464,6 +466,10 @@ agent work in the pane workspace, use the injected environment and
   folder or output. What an agent has on a pane is stated in every state
   response (`agentAccess`). An agent's own panes, and the Orchestrator pane, are
   every agent's to use.
+- On the terminal screen, a shell you open is yours: an agent cannot rename it,
+  bring your window to it, or close it, and its name and folder are not shown
+  to agents, only counted. The server enforces this on every route, not only in
+  the page. A shell an agent opens is any agent's to rename, show and close.
 - The server tells the owner's page from an agent by the key each presents,
   never by a field in the request. The page is handed its own key once, by a
   route that answers only a page reached by a navigation in a browser and only

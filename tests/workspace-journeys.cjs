@@ -312,8 +312,17 @@ async function openShare(page) {
         await page.waitForFunction(() => document.querySelector('.workspace-drawer').open);
         await page.click('#closeBtn');
         await page.waitForFunction(() => document.querySelector('#close-confirm')?.open);
+        // Closing the viewed shell ends that shell. The page is moved to another
+        // shell, or offered "Start a shell" when it was the last one; it is not
+        // left dead.
+        const closing = await page.$eval('#sessionInfo', (el) => el.dataset.sessionId || '');
         await page.click('#close-confirm-close');
-        await page.waitForFunction(() => !document.querySelector('#status').classList.contains('connected'));
+        await page.waitForFunction((id) => {
+          const current = document.querySelector('#sessionInfo')?.dataset.sessionId || '';
+          const empty = document.querySelector('#session-empty');
+          return Boolean(current && current !== id) || Boolean(empty && !empty.hidden);
+        }, {}, closing);
+        assert.strictEqual(await page.$eval(`.t1session-chip[data-session-id="${closing}"]`, (el) => el === null).catch(() => true), true, 'the closed shell leaves the row');
       }
       results.viewports.push({
         width,

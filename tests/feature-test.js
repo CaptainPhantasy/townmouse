@@ -14,6 +14,7 @@
  * reconnect).
  */
 
+const { ownerCookie: mintOwnerCookie, pageHeaders } = require('./helpers/owner-page.cjs');
 const http = require('http');
 const fs = require('fs');
 const os = require('os');
@@ -238,14 +239,27 @@ async function run() {
     wsSend(ws1, { type: 'input', data: 'echo RESUME_MARKER_12345\n' });
     await sleep(400); // let the shell echo + run
 
+    // A shell a page starts is the owner's. The list is read with the owner's
+    // key, which the page gets from the route that answers it alone; an
+    // agent's token lists only the shells agents started.
+    // Opened as a browser opens the page: the cookie goes only to a navigation.
+    const cookie = await mintOwnerCookie(BASE_URL, '/');
+    const boot = await fetch(`${BASE_URL}/api/panes/bootstrap`, { headers: pageHeaders(cookie) });
+    const ownerKey = ((await boot.json()) || {}).ownerKey;
+    assert(!!ownerKey, 'the owner page received its key');
     const token = fs.readFileSync(path.join(os.homedir(), '.townmouse', 'pane-token'), 'utf8').trim();
     const listSessions = async () => {
-      const response = await fetch(`${BASE_URL}/api/sessions`, { headers: { 'X-Townmouse-Token': token } });
-      assert(response.status === 200, `GET /api/sessions with the workspace token answered ${response.status}`);
+      const response = await fetch(`${BASE_URL}/api/sessions`, { headers: { 'X-Townmouse-Owner': ownerKey } });
+      assert(response.status === 200, `GET /api/sessions with the owner's key answered ${response.status}`);
       return response.json();
     };
     const listed = await listSessions();
     assert(listed.sessions.length >= 1, 'session present in the session list while attached');
+    assert(listed.sessions.every((session) => session.createdBy === 'human'), 'a shell a page started is the owner\'s');
+    // The same list to an agent: none of the owner's shells, only their count.
+    const agentsView = await (await fetch(`${BASE_URL}/api/sessions`, { headers: { 'X-Townmouse-Token': token } })).json();
+    assert(agentsView.sessions.length === 0, 'an agent\'s list does not show the owner\'s shell');
+    assert(agentsView.ownerStarted === listed.sessions.length, 'an agent\'s list counts the owner\'s shells');
 
     // Hard-close WITHOUT sending close → the shell must keep running, not die.
     ws1.terminate();
@@ -299,6 +313,12 @@ async function run() {
     // routes let any local process list and kill the owner's shells.
     const unauthenticated = await get('/api/sessions');
     assert(unauthenticated.statusCode === 403, 'the session list refuses a caller without the workspace token');
+    const cookieAlone = await fetch(`${BASE_URL}/api/sessions`, { headers: { Cookie: cookie } });
+    assert(cookieAlone.status === 403, 'the owner\'s cookie alone does not open the session API');
+    const agentsClose = await fetch(`${BASE_URL}/api/sessions/${sid}`, { method: 'DELETE', headers: { 'X-Townmouse-Token': token } });
+    const agentsCloseBody = await agentsClose.json().catch(() => ({}));
+    assert(agentsClose.status === 403 && agentsCloseBody.code === 'OWNER_ONLY', 'an agent cannot close a shell the owner started');
+    assert((await listSessions()).sessions.some((session) => session.id === sid), 'and the shell is still there');
     const oldRoute = await get('/admin/sessions');
     assert(oldRoute.statusCode === 404, 'the unauthenticated /admin/sessions route is gone');
     fs.rmSync(stateDir, { recursive: true, force: true });

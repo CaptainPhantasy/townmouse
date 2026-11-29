@@ -74,7 +74,9 @@ is a production dependency because browser tabs and panes are real Chromium
 pages; `npm ci` downloads a compatible Chromium. If that download is skipped —
 npm 12 skips dependency install scripts by default — TownMouse falls back to an
 installed Chrome, Chromium, Edge, or Brave. Set `TERMINALONE_CHROME` to choose a
-specific binary. `GET /health` reports which engine resolved.
+specific binary. `GET /health` reports which engine resolved. The pages need a
+browser that marks its own requests: Chrome 76 or later, Safari 16.4 or later,
+or Firefox 90 or later.
 
 On Linux, npm 12 skips dependency install scripts by default and node-pty has no
 prebuilt Linux binary; install with `--allow-scripts=node-pty`, or run
@@ -464,8 +466,16 @@ agent work in the pane workspace, use the injected environment and
   every agent's to use.
 - The server tells the owner's page from an agent by the key each presents,
   never by a field in the request. The page is handed its own key once, by a
-  route that answers only a real page navigation; agents hold the workspace
-  token. Neither is asked for the other.
+  route that answers only a page reached by a navigation in a browser and only
+  to that page's own request; agents hold the workspace token. Neither is asked
+  for the other.
+- **What the per-pane setting holds against, and what it does not.** It holds
+  against an agent's own key (the `panes` command, a pane's environment). It
+  does not hold against a program on the same Mac that presents itself as the
+  owner's page: one making ordinary requests is refused, but one that sends a
+  browser's navigation details on purpose, or drives a real browser, is not told
+  apart from the page. That is what the next stage, agents separated from the
+  owner, is for.
 - Browser sessions and grants live in memory. Restarting the server closes them;
   saved browser profiles and seamless session persistence are not implemented.
   The pane layout survives a restart; the grants on your panes do not, so your

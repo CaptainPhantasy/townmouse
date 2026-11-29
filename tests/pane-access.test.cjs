@@ -29,6 +29,7 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 // The sign-in page, its password, and the audit that proves no route brings
 // the value back are shared with the password-results test.
 const { PAGE_PASSWORD, startSignInFixture, passwordAudit } = require('./helpers/sign-in-fixture.cjs');
+const { ownerCookie: mintOwnerCookie, pageHeaders } = require('./helpers/owner-page.cjs');
 
 const results = [];
 let appLog = '';
@@ -89,20 +90,17 @@ async function stop(child) {
 }
 
 // A real page navigation mints the owner cookie; the bootstrap hands the page
-// its key. Before the fix the page was handed the agents' token, and this
-// falls back to presenting it so the same setup runs on either server.
+// its key. The shared helper sends both the way a browser does. Before the fix
+// the page was handed the agents' token, and this falls back to presenting it
+// so the same setup runs on either server.
 async function ownerSession() {
-  const page = await fetch(`${BASE}/panes.html`, { headers: { Accept: 'text/html' } });
-  const setCookies = typeof page.headers.getSetCookie === 'function' ? page.headers.getSetCookie() : [page.headers.get('set-cookie')];
-  const line = (setCookies || []).find((value) => value.startsWith('townmouse_owner='));
-  ensure(line, 'owner page did not set the owner cookie');
-  const cookie = line.split(';')[0];
-  const response = await fetch(`${API}/bootstrap`, { headers: { Cookie: cookie } });
+  const cookie = await mintOwnerCookie(BASE);
+  const response = await fetch(`${API}/bootstrap`, { headers: pageHeaders(cookie) });
   const boot = await response.json();
   ensure(response.ok, 'bootstrap failed', boot);
   const headers = boot.ownerKey
     ? { 'X-Townmouse-Owner': boot.ownerKey }
-    : { 'X-Townmouse-Token': boot.token, Cookie: cookie };
+    : { 'X-Townmouse-Token': boot.token, ...pageHeaders(cookie) };
   return { boot, cookie, token: boot.token, ownerKey: boot.ownerKey || '', headers };
 }
 

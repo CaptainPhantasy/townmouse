@@ -20,6 +20,7 @@ const os = require('os');
 const path = require('path');
 const { spawn } = require('child_process');
 const { PAGE_PASSWORD, startSignInFixture, passwordAudit, ensure, sha256, sleep } = require('./helpers/sign-in-fixture.cjs');
+const { ownerCookie: mintOwnerCookie, pageHeaders } = require('./helpers/owner-page.cjs');
 
 const ROOT = path.join(__dirname, '..');
 const APP_PORT = Number(process.env.PASSWORD_RESULTS_PORT || 11376);
@@ -111,9 +112,7 @@ function client(headers, base = API) {
     await check('the terminal surface\'s own action route never names a focused password field\'s value', async () => {
       // The single-browser workspace has its own owner key and per-tab tokens,
       // and its action route is the one that also reports the focused element.
-      const page = await fetch(`${BASE}/panes.html`, { headers: { Accept: 'text/html' } });
-      const cookie = page.headers.getSetCookie().find((value) => value.startsWith('townmouse_owner=')).split(';')[0];
-      const surfaceBoot = await fetch(`${BASE}/api/browser/bootstrap`, { headers: { Cookie: cookie } });
+      const surfaceBoot = await fetch(`${BASE}/api/browser/bootstrap`, { headers: pageHeaders(await mintOwnerCookie(BASE)) });
       const surfaceKey = ((await surfaceBoot.json()) || {}).key;
       ensure(surfaceBoot.ok && typeof surfaceKey === 'string', 'the terminal surface did not hand the owner its key', surfaceBoot.status);
       const surfaceBase = `${BASE}/api/browser`;

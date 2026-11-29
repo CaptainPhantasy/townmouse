@@ -76,15 +76,15 @@ async function waitHealth() {
 
 // ─── The workspace as an agent reaches it ───────────────────────────────────
 
+const { ownerCookie: mintOwnerCookie, pageHeaders } = require('./helpers/owner-page.cjs');
+
 // The owner's page signs in with its cookie and is handed two things: the
 // workspace token, which is the agents' key, and the page's own key for this
 // run of the server. `owner` stands for the page where only it may act.
 async function ownerSignIn() {
-  const page = await fetch(`${BASE}/panes.html`, { headers: { Accept: 'text/html' } });
-  const cookies = typeof page.headers.getSetCookie === 'function' ? page.headers.getSetCookie() : [page.headers.get('set-cookie')];
-  const cookie = (cookies || []).filter(Boolean).find((value) => value.startsWith('townmouse_owner='));
-  assert(cookie, 'the owner page did not set the owner cookie');
-  const response = await fetch(`${BASE}/api/panes/bootstrap`, { headers: { Cookie: cookie.split(';')[0] } });
+  // Opened as a browser opens the page: the cookie goes only to a navigation.
+  const cookie = await mintOwnerCookie(BASE);
+  const response = await fetch(`${BASE}/api/panes/bootstrap`, { headers: pageHeaders(cookie) });
   assert(response.ok, `the owner bootstrap answered ${response.status}`);
   const payload = await response.json();
   return { token: payload.token, owner: { owner: payload.ownerKey } };

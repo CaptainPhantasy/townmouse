@@ -1185,10 +1185,14 @@ const OWNER_CAPABILITY = crypto.randomBytes(32).toString('hex');
 app.use((req, res, next) => {
   const ownerPage = req.method === 'GET' &&
     (req.path === '/' || req.path === '/index.html' || req.path === '/panes' || req.path === '/panes.html');
-  // Node's fetch (used by the integration tests) cannot send Sec-Fetch-Mode;
-  // a document navigation also identifies itself with Accept: text/html.
-  const navigates = req.get('Sec-Fetch-Mode') === 'navigate' ||
-    String(req.get('Accept') || '').includes('text/html');
+  // A navigation is known by the one detail a browser sets on every request
+  // and nothing else sends unless it sets it on purpose: Sec-Fetch-Mode.
+  // A plain HTTP client that merely asks for the page with "Accept: text/html"
+  // gets the page and no cookie. Sec-Fetch-Dest is deliberately not required:
+  // a document opened through a service worker's fetch() arrives as a
+  // navigation with dest "empty" (measured in Chrome on the terminal surface's
+  // second load), and requiring "document" would lock the person out of it.
+  const navigates = req.get('Sec-Fetch-Mode') === 'navigate';
   if (ownerPage && !req.get('Authorization') && navigates) {
     res.cookie(OWNER_COOKIE, OWNER_CAPABILITY, {
       httpOnly: true,

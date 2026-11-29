@@ -116,23 +116,19 @@ function stopChild(child) {
   });
 }
 
+const { ownerCookie: mintOwnerCookie, pageHeaders } = require('./helpers/owner-page.cjs');
 let ownerCookie = '';
 let ownerKey = '';
 async function request(method, route, { body, token, owner = false, timeoutMs = 30000 } = {}) {
-  if (!ownerCookie) {
-    const page = await fetch(`${BASE}/panes.html`, { headers: { Accept: 'text/html' } });
-    const cookies = typeof page.headers.getSetCookie === 'function' ? page.headers.getSetCookie() : [page.headers.get('set-cookie')];
-    const line = (cookies || []).filter(Boolean).find((value) => value.startsWith('townmouse_owner='));
-    if (!line) throw new Error('the owner page did not set its cookie');
-    ownerCookie = line.split(';')[0];
-  }
+  // Opened as a browser opens the page: the cookie goes only to a navigation.
+  if (!ownerCookie) ownerCookie = await mintOwnerCookie(BASE);
   const headers = {};
   if (token) headers[TOKEN_HEADER] = token;
   else if (owner) {
     // What the owner's page holds: its key for this server run, handed over by
     // the route that answers the page alone.
     if (!ownerKey) {
-      const boot = await fetch(`${BASE}/api/panes/bootstrap`, { headers: { Cookie: ownerCookie } });
+      const boot = await fetch(`${BASE}/api/panes/bootstrap`, { headers: pageHeaders(ownerCookie) });
       ownerKey = ((await boot.json()) || {}).ownerKey;
       if (!ownerKey) throw new Error('the owner page did not receive its key');
     }

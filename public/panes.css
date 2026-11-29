@@ -18,6 +18,12 @@
   --radius: 8px;
   --panel-w: 360px;
   --panel-h: 48dvh;
+  /* A browser pane's address row and typing row are built from these, and the
+     phone layout adds their height to the pane (see "Phone: panes stack"), so
+     the page keeps the room it had before the rows existed. */
+  --browser-row-pad: 5px;
+  --browser-control-h: 30px;
+  --browser-rows-h: calc((var(--browser-control-h) + var(--browser-row-pad) * 2 + 1px) * 2);
   --font-ui: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
   --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
   color-scheme: dark;
@@ -248,7 +254,7 @@ button { cursor: pointer; }
   align-items: center;
   gap: 4px;
   flex: none;
-  padding: 5px;
+  padding: var(--browser-row-pad);
   border-bottom: 1px solid var(--line);
   background: var(--surface);
 }
@@ -259,7 +265,7 @@ button { cursor: pointer; }
   align-items: center;
   justify-content: center;
   flex: none;
-  height: 30px;
+  height: var(--browser-control-h);
   min-width: 30px;
   padding: 0 8px;
   border: 1px solid var(--line-strong);
@@ -291,7 +297,7 @@ button { cursor: pointer; }
 .address-input {
   flex: 1 1 auto;
   min-width: 0;
-  height: 30px;
+  height: var(--browser-control-h);
   padding: 0 8px;
   border: 1px solid var(--line-strong);
   border-radius: 6px;
@@ -332,7 +338,7 @@ button { cursor: pointer; }
   display: flex;
   flex: none;
   gap: 4px;
-  padding: 5px;
+  padding: var(--browser-row-pad);
   border-top: 1px solid var(--line);
   background: var(--surface);
 }
@@ -340,7 +346,7 @@ button { cursor: pointer; }
 .browser-type-input {
   flex: 1 1 auto;
   min-width: 0;
-  height: 30px;
+  height: var(--browser-control-h);
   padding: 0 9px;
   border: 1px solid var(--line-strong);
   border-radius: 6px;
@@ -656,6 +662,23 @@ button { cursor: pointer; }
   letter-spacing: -0.01em;
 }
 
+/* Which version is running: a quiet line under the menu's title, in the part
+   of the sheet that never scrolls away. */
+.sheet-heading {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.sheet-version {
+  margin: 0;
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.35;
+}
+
 .icon-button {
   display: inline-flex;
   align-items: center;
@@ -777,16 +800,6 @@ button { cursor: pointer; }
   letter-spacing: 0.01em;
 }
 
-/* Which version is running, at the foot of the menu. */
-.sheet-version {
-  margin: auto 0 0;
-  padding-top: 12px;
-  border-top: 1px solid var(--line);
-  color: var(--muted);
-  font-family: var(--font-mono);
-  font-size: 11px;
-}
-
 .menu-list {
   display: flex;
   flex-direction: column;
@@ -882,21 +895,25 @@ button { cursor: pointer; }
 }
 
 
-/* Phone: panes stack instead of shrinking to unreadable quarters. */
+/* Phone: panes stack instead of shrinking to unreadable quarters. Content
+   first: a browser pane is taller by exactly its two rows, so the page shows
+   as much as it did before the rows kept their place in the background. */
 @media (max-width: 600px) {
+  :root { --pane-min-h: 45dvh; }
   .pane-grid,
   .pane-grid[data-count="2"],
   .pane-grid[data-count="3"],
   .pane-grid[data-count="4"] {
     grid-template-columns: minmax(0, 1fr);
     grid-template-rows: none;
-    grid-auto-rows: minmax(45dvh, auto);
+    grid-auto-rows: minmax(var(--pane-min-h), auto);
     align-content: start;
     overflow-y: auto;
   }
   .pane-grid[data-count="1"] { grid-template-rows: minmax(0, 1fr); grid-auto-rows: auto; overflow: hidden; }
   .pane-grid[data-count="3"] > .pane:first-child { grid-column: auto; }
-  .pane { min-height: 45dvh; }
+  .pane { min-height: var(--pane-min-h); }
+  .pane-grid:not([data-count="1"]) .pane-browser { min-height: calc(var(--pane-min-h) + var(--browser-rows-h)); }
   .pane-grid[data-count="1"] .pane { min-height: 0; }
 }
 
@@ -968,11 +985,13 @@ button { cursor: pointer; }
 /* Touch targets: every interactive control is at least 44x44 where a finger
    is the pointer. Keep desktop density; expand only on coarse/mobile. */
 @media (pointer: coarse), (max-width: 699px) {
+  /* The browser pane's controls grow here, so its rows grow with them. */
+  :root { --browser-control-h: 44px; }
   .bar-button { min-width: 44px; min-height: 44px; }
   .icon-button { width: 44px; height: 44px; }
   .pane-close, .pane-maximize { width: 44px; min-width: 44px; height: 44px; }
-  .browser-icon-button, .address-go { min-width: 44px; height: 44px; }
-  .address-input, .browser-type-input, .pane-bar input, .pane-bar select { height: 44px; }
+  .browser-icon-button, .address-go { min-width: 44px; }
+  .pane-bar input, .pane-bar select { height: 44px; }
   .tab-select { min-height: 44px; }
   .tab-close { min-width: 44px; }
   .menu-item { min-height: 44px; }

@@ -103,6 +103,18 @@ package:
    ("Versioning" below), then
    merge; nothing else is needed.
 
+**Interim route while npm refuses the sign-in.** On 2026-11-28 npm refused
+this repository's Trusted Publisher sign-in with
+`OIDC token exchange error - package not found`, before and after the
+connection in step 2 was added. The repository was created after 2026-07-15 and
+uses GitHub's newer subject claim; npm/cli issue 9969 reports the same refusal
+for such repositories. Until npm accepts it, store a token as the repository
+secret `NPM_TOKEN` for a release: a granular access token for this package only,
+read and write, with bypass two-factor enabled and the shortest expiry offered.
+The workflow still tries the sign-in first and falls back to the token; with no
+secret stored it uses the sign-in alone. Delete the secret and revoke the token
+after the release. This does not change the rule above: no long-lived token.
+
 The CLI surface is small on purpose:
 
 ```sh

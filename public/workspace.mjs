@@ -1,3 +1,5 @@
+import { createViewedWatch, createPictureLoop } from '/browser-picture.mjs';
+
 const icons = {
   terminal: 'M4 5l6 7-6 7M13 19h7',
   browser: 'M3 7h18M7 4v3M3 4h18v16H3z',
@@ -577,7 +579,6 @@ export async function init(T1) {
   let key;
   let tabs = [];
   let current = null;
-  let busy = false;
   const permissionLabel = (permission) => permission === 'view' ? 'View only' : permission === 'control' ? 'Control' : 'Private';
 
   // The workspace key and the owner capability are minted per server process.
@@ -653,14 +654,15 @@ export async function init(T1) {
     // alive, do not leave recovery latched forever.
     setTimeout(() => { authRecovering = false; }, 5000);
   }
-  async function api(path = '', method = 'GET', data, retry = true) {
+  async function api(path = '', method = 'GET', data, retry = true, signal) {
     // Once the guarded recovery has given up, every poll would otherwise repeat
     // the rejected request (plus a bootstrap fetch) until a manual reload.
     if (authBlocked) throw new Error('Owner session expired. Reload the page to reconnect.');
     const res = await fetch('/api/browser' + path, {
       method,
       headers: { 'Content-Type': 'application/json', 'X-Workspace-Key': key || '' },
-      ...(data ? { body: JSON.stringify(data) } : {})
+      ...(data ? { body: JSON.stringify(data) } : {}),
+      ...(signal ? { signal } : {})
     });
     const value = await res.json().catch(() => ({}));
     if (res.ok) return value;
@@ -801,6 +803,7 @@ export async function init(T1) {
 
   function hide() {
     browser.hidden = true;
+    pictures.unseen();
     body.classList.remove('browser-open', 'browser-max');
     $('browser-expand').setAttribute('aria-expanded', 'false');
     $('browser-expand').innerHTML = icon('expand');
@@ -894,27 +897,49 @@ export async function init(T1) {
     window.__browserResize = setTimeout(() => resizeViewer().catch(() => {}), 250);
   });
 
-  async function refresh() {
-    if (!current || browser.hidden || busy) return;
-    busy = true;
-    const id = current.id;
-    try {
-      const snap = await api('/' + id + '/snapshot');
+  // ── The picture of the page ────────────────────────────────────────────────
+  // One request at a time. While the Browser view can be seen, the request
+  // waits on the server for the next picture (up to SNAPSHOT_WAIT_MS): a change
+  // shows as it happens, and a still page costs one small request per wait and
+  // sends no picture. While the view cannot be seen (the view hidden, another
+  // tab in front, the window minimized, scrolled out of the window), nothing is
+  // asked for until it can be seen again.
+  const SNAPSHOT_WAIT_MS = 500;
+  const SNAPSHOT_RETRY_MS = 60;
+  // After something was done to the page, how long to wait for its picture
+  // before answering; the stream keeps watching after that.
+  const SNAPSHOT_ACTION_WAIT_MS = 150;
+  let pictureOf = null;
+  const pictures = createPictureLoop({
+    waitMs: SNAPSHOT_WAIT_MS,
+    retryMs: SNAPSHOT_RETRY_MS,
+    viewed: () => Boolean(current) && !browser.hidden && viewWatch.viewed(),
+    ready: () => Boolean(current),
+    request: ({ watching, since, waitMs, signal }) => {
+      pictureOf = current.id;
+      return api('/' + current.id + '/snapshot' + (watching ? `?watch=1&since=${since}&wait=${waitMs}` : '?watch=0'), 'GET', undefined, true, signal);
+    },
+    apply: (snapshot, fresh) => {
+      const id = pictureOf;
       if (current?.id !== id) return;
-      Object.assign(current, snap);
+      Object.assign(current, snapshot);
       delete current.image;
-      $('browser-frame').src = 'data:image/jpeg;base64,' + snap.image;
-      const blank = snap.url === 'about:blank';
+      // Only a new picture is put on screen. While a page prompt is waiting the
+      // last picture stays, instead of a broken one.
+      if (fresh && snapshot.image) $('browser-frame').src = 'data:image/jpeg;base64,' + snapshot.image;
+      const blank = snapshot.url === 'about:blank';
       $('browser-frame').hidden = blank;
       $('browser-empty').hidden = !blank;
-      const title = current.kind === 'agent' ? 'Agent browser' : (snap.title || 'New tab');
+      const title = current.kind === 'agent' ? 'Agent browser' : (snapshot.title || 'New tab');
       $('browser-title').textContent = title;
       $('browser-title-compact').textContent = title;
       updateChromeRestoreTitle(title);
-      if (document.activeElement !== $('browser-url')) $('browser-url').value = blank ? '' : snap.url;
+      if (document.activeElement !== $('browser-url')) $('browser-url').value = blank ? '' : snapshot.url;
       updateBrowserState();
       renderTabs();
-    } catch (error) {
+    },
+    failure: (error) => {
+      const id = pictureOf;
       if (/no longer exists|404/i.test(error.message || '')) {
         tabs = tabs.filter((candidate) => candidate.id !== id);
         if (current && current.id === id) {
@@ -927,9 +952,17 @@ export async function init(T1) {
       } else {
         setMessage(error.message || 'Browser snapshot failed.');
       }
-    } finally {
-      busy = false;
     }
+  });
+  const viewWatch = createViewedWatch(browser.querySelector('.browser-canvas'), (viewed) => {
+    if (viewed) pictures.ask(0);
+    else pictures.unseen();
+  });
+
+  // One request now, for a picture of what was just done or just shown.
+  async function refresh() {
+    if (!current || browser.hidden || authBlocked || authRecovering) return;
+    await pictures.refresh(SNAPSHOT_ACTION_WAIT_MS);
   }
 
   async function action(name, data = {}) {
@@ -1384,9 +1417,9 @@ export async function init(T1) {
   } catch (error) {
     if (!authRecovering && !authBlocked) setMessage(error.message);
   }
-  setInterval(() => refresh().catch((error) => {
-    if (!authRecovering && !authBlocked) setMessage(error.message);
-  }), 1000);
+  // The browser view's picture is asked for by `show()` and `refresh()` and
+  // then keeps streaming only while the view can be seen; nothing polls it on
+  // a timer any more.
   // Reconcile the sidebar with the server so a crashed Chromium or a closed
   // context cannot leave a permanently stale tab.
   setInterval(async () => {

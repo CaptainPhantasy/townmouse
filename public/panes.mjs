@@ -4,11 +4,17 @@ import { WebLinksAddon } from '/node_modules/@xterm/addon-web-links/lib/addon-we
 import { chunkInput } from '/input-chunks.mjs';
 import { decodeClipboardText } from '/clipboard-text.mjs';
 import { currentVersion, loadAppVersion } from '/features/app-version.mjs';
+import { createViewedWatch, createPictureLoop } from '/browser-picture.mjs';
 
 const API_ROOT = '/api/panes';
 const STATE_POLL_MS = 1200;
 const READ_POLL_MS = 180;
-const SNAPSHOT_POLL_MS = 1000;
+// A browser pane a person can see keeps one request waiting on the server for
+// its next picture, for this long at a time. A pane nobody can see asks only
+// for its title, address and page prompt, this often; no picture is taken.
+const SNAPSHOT_WAIT_MS = 500;
+const SNAPSHOT_RETRY_MS = 60;
+const SNAPSHOT_IDLE_MS = 3000;
 const MAX_HISTORY = 120000;
 const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
 
@@ -544,14 +550,15 @@ async function answerPageDialog(action) {
   }
 }
 
-async function api(path, { method = 'GET', body } = {}) {
+async function api(path, { method = 'GET', body, signal } = {}) {
   const headers = { 'X-Townmouse-Token': token };
   if (body !== undefined) headers['Content-Type'] = 'application/json';
   const response = await fetch(API_ROOT + path, {
     method,
     headers,
     cache: 'no-store',
-    body: body === undefined ? undefined : JSON.stringify(body)
+    body: body === undefined ? undefined : JSON.stringify(body),
+    ...(signal ? { signal } : {})
   });
   let payload = null;
   try { payload = await response.json(); } catch (_) { payload = null; }
@@ -1275,7 +1282,8 @@ function disposeRecord(record, { keepInput = false } = {}) {
     if (pump.inputTimer) { clearTimeout(pump.inputTimer); pump.inputTimer = 0; }
     inputPumps.delete(record.id);
   }
-  if (record.snapshotTimer) { clearTimeout(record.snapshotTimer); record.snapshotTimer = 0; }
+  if (record.viewWatch) { record.viewWatch.stop(); record.viewWatch = null; }
+  if (record.pictures) { record.pictures.stop(); record.pictures = null; }
   if (record.wheelTimer) { clearTimeout(record.wheelTimer); record.wheelTimer = 0; }
   if (record.fitFrame) { cancelAnimationFrame(record.fitFrame); record.fitFrame = 0; }
   if (record.resizeObserver) {
@@ -1666,10 +1674,10 @@ function createBrowserPane(pane) {
     height: 800,
     currentUrl: pane.url || '',
     addressDirty: false,
-    lastImage: '',
-    snapshotBusy: false,
-    snapshotWanted: false,
-    snapshotTimer: 0,
+    // Whether a person can see this pane right now, and its picture stream.
+    viewed: false,
+    pictures: null,
+    viewWatch: null,
     wheelDelta: 0,
     wheelDeltaX: 0,
     wheelTimer: 0,
@@ -1771,6 +1779,30 @@ function createBrowserPane(pane) {
   wireDrop(root, pane.id);
   wirePaneReorder(root, pane.id);
   wireBrowserContext(record);
+  // The pane's picture: fast while a person can see the pane, nothing (only
+  // its title, address and page prompt) while they cannot.
+  record.pictures = createPictureLoop({
+    waitMs: SNAPSHOT_WAIT_MS,
+    retryMs: SNAPSHOT_RETRY_MS,
+    idleMs: SNAPSHOT_IDLE_MS,
+    viewed: () => record.viewed,
+    request: ({ watching, since, waitMs, signal }) => api(
+      `/panes/${record.id}/browser/snapshot${watching ? `?watch=1&since=${since}&wait=${waitMs}` : '?watch=0'}`,
+      { signal }
+    ),
+    apply: (snapshot, fresh) => applySnapshot(record, snapshot, fresh),
+    failure: () => {
+      if (record.disposed) return;
+      record.root.classList.add('is-offline');
+      record.reopenButton.hidden = false;
+    }
+  });
+  record.viewWatch = createViewedWatch(record.view, (viewed) => {
+    record.viewed = viewed;
+    if (record.disposed) return;
+    if (viewed) requestSnapshot(record, 0);
+    else record.pictures.unseen();
+  });
   const resizeBrowser = () => {
     if (record.disposed || !record.root.isConnected) return;
     // Fixed-size mode: the human's viewer never rearranges the page. The image
@@ -1850,43 +1882,16 @@ async function toggleBrowserSizing(record) {
   }
 }
 
+// Ask for the pane's picture soon. While the pane can be seen the request goes
+// out at once (it waits on the server for the picture, so the old pause for a
+// repaint is not needed); while it cannot, after `delay` ms, without a picture.
 function requestSnapshot(record, delay = 0) {
-  if (record.disposed) return;
-  if (record.snapshotBusy) {
-    record.snapshotWanted = true;
-    return;
-  }
-  if (record.snapshotTimer) clearTimeout(record.snapshotTimer);
-  record.snapshotTimer = window.setTimeout(() => {
-    record.snapshotTimer = 0;
-    void pollSnapshot(record);
-  }, Math.max(0, delay));
+  if (record.disposed || !record.pictures) return;
+  record.pictures.ask(delay);
 }
 
-async function pollSnapshot(record) {
-  if (record.disposed || !record.root.isConnected) return;
-  if (record.snapshotBusy) {
-    record.snapshotWanted = true;
-    return;
-  }
-  record.snapshotBusy = true;
-  record.snapshotWanted = false;
-  try {
-    const snapshot = await api(`/panes/${record.id}/browser/snapshot`);
-    if (record.disposed) return;
-    applySnapshot(record, snapshot);
-  } catch (error) {
-    if (!record.disposed) {
-      record.root.classList.add('is-offline');
-      record.reopenButton.hidden = false;
-    }
-  } finally {
-    record.snapshotBusy = false;
-    if (!record.disposed) requestSnapshot(record, record.snapshotWanted ? 120 : SNAPSHOT_POLL_MS);
-  }
-}
-
-function applySnapshot(record, snapshot) {
+// `fresh`: the answer carries a picture the pane has not shown yet.
+function applySnapshot(record, snapshot, fresh = Boolean(snapshot && snapshot.image)) {
   if (!snapshot) return;
   const width = Number(snapshot.width);
   const height = Number(snapshot.height);
@@ -1903,8 +1908,7 @@ function applySnapshot(record, snapshot) {
     record.titleEl.title = snapshot.title;
     record.closeButton.setAttribute('aria-label', `Close browser pane ${snapshot.title}`);
   }
-  if (snapshot.image && snapshot.image !== record.lastImage) {
-    record.lastImage = snapshot.image;
+  if (fresh && snapshot.image) {
     record.image.src = `data:image/jpeg;base64,${snapshot.image}`;
     record.image.alt = snapshot.title ? `Snapshot of ${snapshot.title}` : 'Browser page snapshot';
   }
@@ -1932,8 +1936,10 @@ async function onBrowserImageClick(record, event) {
   if (record.suppressClickUntil && Date.now() < record.suppressClickUntil) return;
   const rect = record.image.getBoundingClientRect();
   if (rect.width <= 0 || rect.height <= 0) return;
-  const width = record.width || record.image.naturalWidth;
-  const height = record.height || record.image.naturalHeight;
+  // The picture on screen is what the person clicked: map against its own
+  // size, not against the size the page may have changed to a moment later.
+  const width = record.image.naturalWidth || record.width;
+  const height = record.image.naturalHeight || record.height;
   if (!width || !height) return;
   const scale = Math.min(rect.width / width, rect.height / height);
   if (!Number.isFinite(scale) || scale <= 0) return;

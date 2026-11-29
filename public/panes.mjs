@@ -4,11 +4,17 @@ import { WebLinksAddon } from '/node_modules/@xterm/addon-web-links/lib/addon-we
 import { chunkInput } from '/input-chunks.mjs';
 import { decodeClipboardText } from '/clipboard-text.mjs';
 import { currentVersion, loadAppVersion } from '/features/app-version.mjs';
+import { createViewedWatch, createPictureLoop } from '/browser-picture.mjs';
 
 const API_ROOT = '/api/panes';
 const STATE_POLL_MS = 1200;
 const READ_POLL_MS = 180;
-const SNAPSHOT_POLL_MS = 1000;
+// A browser pane a person can see keeps one request waiting on the server for
+// its next picture, for this long at a time. A pane nobody can see asks only
+// for its title, address and page prompt, this often; no picture is taken.
+const SNAPSHOT_WAIT_MS = 500;
+const SNAPSHOT_RETRY_MS = 60;
+const SNAPSHOT_IDLE_MS = 3000;
 const MAX_HISTORY = 120000;
 const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
 
@@ -109,7 +115,10 @@ const MAXIMIZE_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true" fill="none" s
 const RESTORE_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 4v5H4M15 4v5h5M4 15h5v5M20 15h-5v5M9 9h6v6H9z"/></svg>';
 const LOCK_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg>';
 
-let token = '';
+// The page's own key, handed over once by the bootstrap route. It is the
+// owner's: the server takes it for the person's page, and takes the workspace
+// token for an agent, so this page never needs the token an agent holds.
+let ownerKey = '';
 let currentState = null;
 let lastSignature = '';
 let currentTabId = null;
@@ -544,17 +553,28 @@ async function answerPageDialog(action) {
   }
 }
 
-async function api(path, { method = 'GET', body } = {}) {
-  const headers = { 'X-Townmouse-Token': token };
+async function sendAsOwner(path, method, body, signal) {
+  const headers = { 'X-Townmouse-Owner': ownerKey };
   if (body !== undefined) headers['Content-Type'] = 'application/json';
   const response = await fetch(API_ROOT + path, {
     method,
     headers,
     cache: 'no-store',
-    body: body === undefined ? undefined : JSON.stringify(body)
+    body: body === undefined ? undefined : JSON.stringify(body),
+    ...(signal ? { signal } : {})
   });
   let payload = null;
   try { payload = await response.json(); } catch (_) { payload = null; }
+  return { response, payload };
+}
+
+async function api(path, { method = 'GET', body, signal } = {}) {
+  let { response, payload } = await sendAsOwner(path, method, body, signal);
+  // The server did not know the page's key: it restarted and minted a new
+  // one. Renew it once and ask again rather than drawing an agent's view.
+  if (response.status === 403 && payload && payload.code === 'UNKNOWN_KEY') {
+    if (await renewOwnerKey()) ({ response, payload } = await sendAsOwner(path, method, body, signal));
+  }
   if (!response.ok) {
     throw new Error((payload && payload.error) || `Request failed (${response.status}).`);
   }
@@ -774,7 +794,7 @@ function paneCountLabel(count) {
 }
 
 async function refresh() {
-  if (!token) return currentState;
+  if (!ownerKey) return currentState;
   if (refreshInFlight) {
     try { await refreshInFlight; } catch (_) { /* previous refresh already reported */ }
   }
@@ -798,6 +818,12 @@ async function refresh() {
 
 function applyState(next, { force = false } = {}) {
   if (!next || !Array.isArray(next.tabs)) return;
+  // A poll that left before a change can arrive after it. An older answer
+  // never replaces a newer one, so a grant just given does not flash back to
+  // Private, and a title does not flicker to what it was.
+  const older = currentState && next.epoch === currentState.epoch &&
+    Number(next.seq) < Number(currentState.seq);
+  if (!force && older) return;
   const previousTabId = currentState && currentState.activeTabId;
   currentState = next;
   updateChrome();
@@ -853,14 +879,20 @@ function renderTabStrip() {
   list.setAttribute('aria-label', 'Workspace tabs');
   for (const tab of tabs) {
     const active = tab.id === currentState.activeTabId;
+    // An ask waiting in a tab the person is not looking at is marked here, so
+    // it is not left waiting unseen.
+    const waiting = tab.panes.some((pane) => pane.accessRequest);
     const item = document.createElement('div');
-    item.className = 'tabstrip-item' + (active ? ' is-active' : '');
+    item.className = 'tabstrip-item' + (active ? ' is-active' : '') + (waiting ? ' has-ask' : '');
     item.dataset.createdBy = tab.createdBy || 'human';
     const button = document.createElement('button');
     button.type = 'button';
     button.className = 'tabstrip-tab' + (active ? ' is-active' : '') + (tab.createdBy === 'agent' ? ' agent-tab' : '');
     button.textContent = tab.title;
-    if (tab.createdBy === 'agent') button.title = `${tab.title} — created by an agent`;
+    const hint = waiting
+      ? `${tab.title} — an agent is waiting for your answer`
+      : (tab.createdBy === 'agent' ? `${tab.title} — created by an agent` : '');
+    if (hint) button.title = hint;
     button.setAttribute('role', 'tab');
     button.setAttribute('aria-selected', active ? 'true' : 'false');
     button.setAttribute('aria-controls', 'pane-grid');
@@ -1127,6 +1159,177 @@ function formatAge(ms) {
   return `${Math.round(hours / 24)}d`;
 }
 
+// ─── Agent access ──────────────────────────────────────────────────────────
+//
+// The answer to the only question that matters about a pane: what can an
+// agent do in it? Each of the owner's panes says so in its header, and the
+// same control changes it: Private, View only, Allow control, which are the
+// terminal surface's three levels in its own words. An agent's pane carries
+// its "agent" badge instead and needs no control. When an agent asks for
+// access, the ask docks under the header of the pane it is about and pushes
+// that pane's content down; nothing is drawn over a live pane.
+
+const ACCESS_LEVELS = ['private', 'view', 'control'];
+const ACCESS_LABEL = { private: 'Private', view: 'View only', control: 'Allow control' };
+
+function accessLevelOf(pane) {
+  const level = pane && pane.agentAccess && pane.agentAccess.level;
+  return ACCESS_LABEL[level] ? level : 'private';
+}
+
+function attachPaneAccess(root, record, pane) {
+  root.dataset.agentAccess = accessLevelOf(pane);
+  if (pane.createdBy === 'agent') return;
+  const header = root.querySelector('.pane-header');
+  if (!header) return;
+  const label = document.createElement('label');
+  label.className = 'pane-access';
+  const caption = document.createElement('span');
+  caption.className = 'pane-access-label';
+  caption.setAttribute('aria-hidden', 'true');
+  caption.textContent = 'Agent access';
+  const select = document.createElement('select');
+  select.className = 'pane-access-select';
+  select.setAttribute('aria-label', 'Agent access');
+  select.title = 'What an agent may do in this pane';
+  for (const level of ACCESS_LEVELS) {
+    const option = document.createElement('option');
+    option.value = level;
+    option.textContent = ACCESS_LABEL[level];
+    select.append(option);
+  }
+  select.value = accessLevelOf(pane);
+  select.addEventListener('change', () => { void setPaneAccess(record, select.value); });
+  label.append(caption, select);
+  header.insertBefore(label, root.querySelector('.pane-maximize'));
+
+  const ask = document.createElement('div');
+  ask.className = 'pane-ask';
+  ask.setAttribute('role', 'region');
+  ask.setAttribute('aria-label', 'Agent access request');
+  ask.hidden = true;
+  root.insertBefore(ask, root.querySelector('.pane-body'));
+  record.accessSelect = select;
+  record.askEl = ask;
+}
+
+// The header says one level in both of its ways at once: the word in the
+// control and the tone around it never disagree.
+function showPaneAccess(record, level) {
+  if (record.root.dataset.agentAccess !== level) record.root.dataset.agentAccess = level;
+  if (record.accessSelect && record.accessSelect.value !== level) record.accessSelect.value = level;
+}
+
+function syncPaneAccess(record, pane) {
+  // While the person is choosing in the control, or a change of theirs is on
+  // its way, the header keeps saying what it said: a poll arriving then must
+  // neither pull the control back nor recolour it under them.
+  const held = record.accessBusy || document.activeElement === record.accessSelect;
+  if (!held) showPaneAccess(record, accessLevelOf(pane));
+  renderPaneAsk(record, pane);
+}
+
+// A change the page itself made has landed: the header shows what the server
+// says now. Focus does not hold it back here, because an answer given on the
+// ask strip moves the focus onto the control as the strip goes.
+function settlePaneAccess(record) {
+  record.accessBusy = false;
+  let pane = null;
+  for (const tab of (currentState && currentState.tabs) || []) {
+    pane = (tab.panes || []).find((candidate) => candidate.id === record.id);
+    if (pane) break;
+  }
+  showPaneAccess(record, pane ? accessLevelOf(pane) : record.root.dataset.agentAccess);
+}
+
+async function setPaneAccess(record, level) {
+  record.accessBusy = true;
+  try {
+    applyState(await api(`/panes/${record.id}/permission`, { method: 'POST', body: { permission: level } }));
+    const said = level === 'private' ? 'Sharing revoked. Agents can no longer reach this pane.'
+      : `Agents can now ${level === 'view' ? 'look at' : 'control'} this pane.`;
+    showNotice(said, 'info', 3200);
+    logStatus(said);
+  } catch (error) {
+    showNotice(error.message || 'Could not change what an agent may do.', 'error');
+  } finally {
+    settlePaneAccess(record);
+  }
+}
+
+// An ask is redrawn only when it is a different ask, so a poll arriving while
+// the person is reading it does not rebuild the buttons under their finger.
+function renderPaneAsk(record, pane) {
+  const ask = record.askEl;
+  if (!ask) return;
+  const request = pane.accessRequest || null;
+  const signature = request ? `${request.at}:${request.level}` : '';
+  if (signature === record.askRendered) return;
+  const heldFocus = ask.contains(document.activeElement);
+  record.askRendered = signature;
+  ask.replaceChildren();
+  if (!request) {
+    ask.hidden = true;
+    if (heldFocus && record.accessSelect) record.accessSelect.focus();
+    return;
+  }
+  const text = document.createElement('p');
+  text.className = 'pane-ask-text';
+  const lead = document.createElement('strong');
+  lead.textContent = `An agent asks for ${request.label}.`;
+  text.append(lead, request.message ? ` ${request.message}` : '');
+  const actions = document.createElement('div');
+  actions.className = 'pane-ask-actions';
+  const answer = (label, value, primary) => {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'btn' + (primary ? ' btn-primary' : value === 'decline' ? ' btn-quiet' : '');
+    button.textContent = label;
+    button.addEventListener('click', () => {
+      // A second press while the answer is on its way does nothing. The
+      // buttons are not disabled for it: a disabled button drops the
+      // keyboard focus, and the focus is about to move to the control.
+      if (record.askBusy) return;
+      record.askBusy = true;
+      void answerPaneAsk(record, value);
+    });
+    return button;
+  };
+  // Least to most, the order of the levels themselves; the answer to the ask
+  // is the primary control on the right, where this surface puts it.
+  actions.append(answer('Not now', 'decline'));
+  if (request.level === 'control') actions.append(answer(ACCESS_LABEL.view, 'view'));
+  actions.append(answer(ACCESS_LABEL[request.level], request.level, true));
+  ask.append(text, actions);
+  ask.hidden = false;
+  logStatus(`An agent asks for ${request.label} on ${record.titleEl.textContent}.`);
+}
+
+async function answerPaneAsk(record, value) {
+  try {
+    if (value === 'decline') {
+      await api(`/panes/${record.id}/request-access`, { method: 'DELETE' });
+      await refresh();
+      const said = 'Told the agent not now. What an agent may do is unchanged.';
+      showNotice(said, 'info', 3200);
+      logStatus(said);
+      return;
+    }
+    record.accessBusy = true;
+    applyState(await api(`/panes/${record.id}/permission`, { method: 'POST', body: { permission: value } }));
+    const said = `Agents can now ${value === 'view' ? 'look at' : 'control'} this pane.`;
+    showNotice(said, 'info', 3200);
+    logStatus(said);
+  } catch (error) {
+    showNotice(error.message || 'Could not answer the agent.', 'error');
+    record.askRendered = '';
+    await refresh();
+  } finally {
+    record.askBusy = false;
+    settlePaneAccess(record);
+  }
+}
+
 function updatePaneChrome(tab) {
   if (!tab) { updateBackButton(); updateKeybar(); updateHostContext(); return; }
   const activeId = effectiveActivePaneId(tab);
@@ -1138,6 +1341,7 @@ function updatePaneChrome(tab) {
     if (record.titleEl.textContent !== title) record.titleEl.textContent = title;
     record.titleEl.title = title;
     record.closeButton.setAttribute('aria-label', `Close ${pane.kind} pane ${title}`);
+    syncPaneAccess(record, pane);
     if (record.kind === 'terminal') {
       const status = pane.status === 'exited' ? 'exited' : 'running';
       if (record.root.dataset.status !== status) record.root.dataset.status = status;
@@ -1275,7 +1479,8 @@ function disposeRecord(record, { keepInput = false } = {}) {
     if (pump.inputTimer) { clearTimeout(pump.inputTimer); pump.inputTimer = 0; }
     inputPumps.delete(record.id);
   }
-  if (record.snapshotTimer) { clearTimeout(record.snapshotTimer); record.snapshotTimer = 0; }
+  if (record.viewWatch) { record.viewWatch.stop(); record.viewWatch = null; }
+  if (record.pictures) { record.pictures.stop(); record.pictures = null; }
   if (record.wheelTimer) { clearTimeout(record.wheelTimer); record.wheelTimer = 0; }
   if (record.fitFrame) { cancelAnimationFrame(record.fitFrame); record.fitFrame = 0; }
   if (record.resizeObserver) {
@@ -1338,6 +1543,7 @@ function createTerminalPane(pane) {
   root.addEventListener('focusin', () => { void setActivePane(pane.id); });
   record.closeButton.addEventListener('click', () => { requestClose('pane', pane.id, record.titleEl.textContent); });
   records.set(pane.id, record);
+  attachPaneAccess(root, record, pane);
   wireDrop(root, pane.id);
   wirePaneReorder(root, pane.id);
   wirePaneContext(root, record);
@@ -1526,7 +1732,7 @@ async function startTerminalStream(record) {
   record.streamController = controller;
   try {
     const response = await fetch(`/api/panes/panes/${record.id}/stream?since=${record.offset || 0}`, {
-      headers: { 'X-Townmouse-Token': token },
+      headers: { 'X-Townmouse-Owner': ownerKey },
       signal: controller.signal,
       cache: 'no-store'
     });
@@ -1666,10 +1872,10 @@ function createBrowserPane(pane) {
     height: 800,
     currentUrl: pane.url || '',
     addressDirty: false,
-    lastImage: '',
-    snapshotBusy: false,
-    snapshotWanted: false,
-    snapshotTimer: 0,
+    // Whether a person can see this pane right now, and its picture stream.
+    viewed: false,
+    pictures: null,
+    viewWatch: null,
     wheelDelta: 0,
     wheelDeltaX: 0,
     wheelTimer: 0,
@@ -1768,9 +1974,34 @@ function createBrowserPane(pane) {
   record.view.addEventListener('touchend', () => { touchActive = false; }, { passive: true });
 
   records.set(pane.id, record);
+  attachPaneAccess(root, record, pane);
   wireDrop(root, pane.id);
   wirePaneReorder(root, pane.id);
   wireBrowserContext(record);
+  // The pane's picture: fast while a person can see the pane, nothing (only
+  // its title, address and page prompt) while they cannot.
+  record.pictures = createPictureLoop({
+    waitMs: SNAPSHOT_WAIT_MS,
+    retryMs: SNAPSHOT_RETRY_MS,
+    idleMs: SNAPSHOT_IDLE_MS,
+    viewed: () => record.viewed,
+    request: ({ watching, since, waitMs, signal }) => api(
+      `/panes/${record.id}/browser/snapshot${watching ? `?watch=1&since=${since}&wait=${waitMs}` : '?watch=0'}`,
+      { signal }
+    ),
+    apply: (snapshot, fresh) => applySnapshot(record, snapshot, fresh),
+    failure: () => {
+      if (record.disposed) return;
+      record.root.classList.add('is-offline');
+      record.reopenButton.hidden = false;
+    }
+  });
+  record.viewWatch = createViewedWatch(record.view, (viewed) => {
+    record.viewed = viewed;
+    if (record.disposed) return;
+    if (viewed) requestSnapshot(record, 0);
+    else record.pictures.unseen();
+  });
   const resizeBrowser = () => {
     if (record.disposed || !record.root.isConnected) return;
     // Fixed-size mode: the human's viewer never rearranges the page. The image
@@ -1850,43 +2081,16 @@ async function toggleBrowserSizing(record) {
   }
 }
 
+// Ask for the pane's picture soon. While the pane can be seen the request goes
+// out at once (it waits on the server for the picture, so the old pause for a
+// repaint is not needed); while it cannot, after `delay` ms, without a picture.
 function requestSnapshot(record, delay = 0) {
-  if (record.disposed) return;
-  if (record.snapshotBusy) {
-    record.snapshotWanted = true;
-    return;
-  }
-  if (record.snapshotTimer) clearTimeout(record.snapshotTimer);
-  record.snapshotTimer = window.setTimeout(() => {
-    record.snapshotTimer = 0;
-    void pollSnapshot(record);
-  }, Math.max(0, delay));
+  if (record.disposed || !record.pictures) return;
+  record.pictures.ask(delay);
 }
 
-async function pollSnapshot(record) {
-  if (record.disposed || !record.root.isConnected) return;
-  if (record.snapshotBusy) {
-    record.snapshotWanted = true;
-    return;
-  }
-  record.snapshotBusy = true;
-  record.snapshotWanted = false;
-  try {
-    const snapshot = await api(`/panes/${record.id}/browser/snapshot`);
-    if (record.disposed) return;
-    applySnapshot(record, snapshot);
-  } catch (error) {
-    if (!record.disposed) {
-      record.root.classList.add('is-offline');
-      record.reopenButton.hidden = false;
-    }
-  } finally {
-    record.snapshotBusy = false;
-    if (!record.disposed) requestSnapshot(record, record.snapshotWanted ? 120 : SNAPSHOT_POLL_MS);
-  }
-}
-
-function applySnapshot(record, snapshot) {
+// `fresh`: the answer carries a picture the pane has not shown yet.
+function applySnapshot(record, snapshot, fresh = Boolean(snapshot && snapshot.image)) {
   if (!snapshot) return;
   const width = Number(snapshot.width);
   const height = Number(snapshot.height);
@@ -1903,8 +2107,7 @@ function applySnapshot(record, snapshot) {
     record.titleEl.title = snapshot.title;
     record.closeButton.setAttribute('aria-label', `Close browser pane ${snapshot.title}`);
   }
-  if (snapshot.image && snapshot.image !== record.lastImage) {
-    record.lastImage = snapshot.image;
+  if (fresh && snapshot.image) {
     record.image.src = `data:image/jpeg;base64,${snapshot.image}`;
     record.image.alt = snapshot.title ? `Snapshot of ${snapshot.title}` : 'Browser page snapshot';
   }
@@ -1932,8 +2135,10 @@ async function onBrowserImageClick(record, event) {
   if (record.suppressClickUntil && Date.now() < record.suppressClickUntil) return;
   const rect = record.image.getBoundingClientRect();
   if (rect.width <= 0 || rect.height <= 0) return;
-  const width = record.width || record.image.naturalWidth;
-  const height = record.height || record.image.naturalHeight;
+  // The picture on screen is what the person clicked: map against its own
+  // size, not against the size the page may have changed to a moment later.
+  const width = record.image.naturalWidth || record.width;
+  const height = record.image.naturalHeight || record.height;
   if (!width || !height) return;
   const scale = Math.min(rect.width / width, rect.height / height);
   if (!Number.isFinite(scale) || scale <= 0) return;
@@ -2550,41 +2755,89 @@ function startStatePolling() {
   });
 }
 
+// The bootstrap route answers only a page that arrived by a real navigation
+// (it carries the owner cookie), and hands the page its key for this server
+// run along with the workspace.
+let lastBootstrapError = '';
+async function fetchBootstrap() {
+  try {
+    const response = await fetch(`${API_ROOT}/bootstrap`, { cache: 'no-store' });
+    const payload = await response.json().catch(() => null);
+    if (!response.ok) {
+      lastBootstrapError = (payload && payload.error) || `Workspace bootstrap failed (${response.status}).`;
+      return null;
+    }
+    return payload && payload.ownerKey && payload.state ? payload : null;
+  } catch (error) {
+    lastBootstrapError = error.message || 'Could not reach the workspace.';
+    return null;
+  }
+}
+
+function adoptBootstrap(payload) {
+  ownerKey = payload.ownerKey;
+  let previousEpoch = '';
+  try { previousEpoch = window.sessionStorage.getItem('townmouse.workspaceEpoch') || ''; } catch (_) { /* storage disabled */ }
+  const epoch = payload.state.epoch;
+  applyState(payload.state, { force: true });
+  if (previousEpoch && epoch && previousEpoch !== epoch) {
+    showNotice('Workspace restarted. Layout restored; terminal scrollback and running jobs are gone.', 'info', 9000);
+  }
+  if (epoch) {
+    try { window.sessionStorage.setItem('townmouse.workspaceEpoch', epoch); } catch (_) { /* storage disabled */ }
+  }
+}
+
+// The page key and the owner cookie are minted per server run. After a
+// restart the page holds stale ones. Renew them from the cookie without
+// troubling the person and, if the cookie has gone too, reload the page
+// once, which is what mints a fresh one. A second reload within moments
+// cannot help, so then the person is told instead.
+const RELOAD_GUARD_KEY = 'townmouse.panesReloadAt';
+let renewal = null;
+function renewOwnerKey() {
+  if (!renewal) {
+    renewal = (async () => {
+      const payload = await fetchBootstrap();
+      if (payload) { adoptBootstrap(payload); return true; }
+      let last = 0;
+      try { last = Number(window.sessionStorage.getItem(RELOAD_GUARD_KEY) || 0); } catch (_) { /* storage disabled */ }
+      if (!(Date.now() - last < 15000)) {
+        try { window.sessionStorage.setItem(RELOAD_GUARD_KEY, String(Date.now())); } catch (_) { /* storage disabled */ }
+        window.location.reload();
+        // If a beforeunload handler keeps this document alive, the renewal
+        // must not stay latched forever.
+        await new Promise((resolve) => window.setTimeout(resolve, 5000));
+        return false;
+      }
+      showNotice('Owner session expired. Reload the page to keep working in your panes.', 'error', 0);
+      return false;
+    })().finally(() => { renewal = null; });
+  }
+  return renewal;
+}
+
 async function bootstrap() {
   if (booting) return;
   booting = true;
   els.emptyTitle.textContent = 'Connecting to the workspace';
   els.emptyCopy.textContent = 'Reading tabs and panes.';
   els.emptyActions.hidden = true;
-  try {
-    const response = await fetch(`${API_ROOT}/bootstrap`, { cache: 'no-store' });
-    let payload = null;
-    try { payload = await response.json(); } catch (_) { payload = null; }
-    if (!response.ok) throw new Error((payload && payload.error) || `Workspace bootstrap failed (${response.status}).`);
-    if (!payload || !payload.token) throw new Error('Workspace bootstrap did not return a token.');
-    token = payload.token;
-    const previousEpoch = window.sessionStorage.getItem('townmouse.workspaceEpoch');
-    const epoch = payload.state && payload.state.epoch;
-    applyState(payload.state, { force: true });
-    clearTimeout(noticeTimer);
-    els.notice.hidden = true;
-    if (previousEpoch && epoch && previousEpoch !== epoch) {
-      showNotice('Workspace restarted. Layout restored; terminal scrollback and running jobs are gone.', 'info', 9000);
-    }
-    if (epoch) {
-      try { window.sessionStorage.setItem('townmouse.workspaceEpoch', epoch); } catch (_) { /* storage disabled */ }
-    }
-    logStatus('Workspace ready.');
-  } catch (error) {
-    token = '';
+  const payload = await fetchBootstrap();
+  if (!payload) {
+    ownerKey = '';
     booting = false;
     els.emptyTitle.textContent = 'Workspace unavailable';
     els.emptyCopy.textContent = 'Waiting for the local server. Retrying.';
     els.emptyActions.hidden = true;
-    showNotice(error.message || 'Could not reach the workspace. Retrying.', 'error', 0);
+    showNotice(lastBootstrapError || 'Could not reach the workspace. Retrying.', 'error', 0);
     window.setTimeout(() => { void bootstrap(); }, 1800);
     return;
   }
+  adoptBootstrap(payload);
+  clearTimeout(noticeTimer);
+  els.notice.hidden = true;
+  logStatus('Workspace ready.');
   booting = false;
   startStatePolling();
 }

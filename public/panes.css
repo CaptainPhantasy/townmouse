@@ -13,6 +13,7 @@
   --mint: var(--accent);
   --mint-ink: #07101d;
   --danger: #ffb3ac;
+  --agent: #e9d6a1; /* the tone that marks anything an agent can reach */
   --bar-height: 52px;
   --radius: 8px;
   --panel-w: 360px;
@@ -1272,4 +1273,142 @@ button { cursor: pointer; }
   body.keyboard-open .panes-app.panel-open.dialog-open {
     bottom: max(calc(var(--panel-h) + 16px), calc(var(--keyboard-inset, 0px) + var(--bar-height) + env(safe-area-inset-bottom, 0px) + 216px));
   }
+}
+
+/* ─── Agent access ───────────────────────────────────────────────────────── */
+
+/* What an agent may do in a pane is said in the pane's own header, next to
+   its kind. The owner's panes carry the control; an agent's pane carries its
+   "agent" badge instead. The pane is a size container, so its own width and
+   not the window's decides what fits in the header. */
+.pane { container-type: inline-size; }
+
+.pane-access {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: none;
+  color: var(--muted);
+  transition: color 180ms cubic-bezier(.2, .8, .2, 1);
+}
+
+.pane-access-label {
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 500;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+/* Grant change: the control's text and boundary take the agent tone, 180ms,
+   cubic-bezier(.2,.8,.2,1); reduced motion: immediate. */
+.pane-access-select {
+  appearance: none;
+  -webkit-appearance: none;
+  height: 22px;
+  min-width: 0;
+  padding: 0 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: 6px;
+  background: #0d1219;
+  color: inherit;
+  font-family: var(--font-ui);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  cursor: pointer;
+  transition: border-color 180ms cubic-bezier(.2, .8, .2, 1);
+}
+
+/* The chevron is drawn from the control's own colour, in the stroke the other
+   icons use. It sits on the label, so a tap on it reaches the control. */
+.pane-access::after {
+  content: '';
+  flex: none;
+  width: 10px;
+  height: 10px;
+  margin-left: -3px;
+  background-color: currentColor;
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 9l6 6 6-6'/%3E%3C/svg%3E") center / contain no-repeat;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 9l6 6 6-6'/%3E%3C/svg%3E") center / contain no-repeat;
+  transition: color 180ms cubic-bezier(.2, .8, .2, 1);
+}
+
+/* Focus is the file's own 2px ring for every select; nothing extra is needed. */
+
+.pane[data-agent-access="view"] .pane-access,
+.pane[data-agent-access="control"] .pane-access { color: var(--agent); }
+.pane[data-agent-access="view"] .pane-access-select,
+.pane[data-agent-access="control"] .pane-access-select { border-color: color-mix(in srgb, var(--agent) 50%, transparent); }
+
+/* The caption yields first: the pane's own title keeps its room. */
+@container (max-width: 559px) {
+  .pane-access-label { display: none; }
+}
+
+/* Touch: the control fills the header, which is 44pt on a touch screen. */
+@media (pointer: coarse) {
+  .pane-header { height: 44px; }
+}
+@media (pointer: coarse), (max-width: 699px) {
+  .pane-access-select { height: 44px; min-width: 44px; padding: 0 10px; }
+}
+@media (max-width: 699px) {
+  .pane-access-select { font-size: 16px; }
+}
+
+/* An agent's ask docks under the header of the pane it is about, and the
+   pane's content gives up the row. It never covers a live surface. */
+.pane-ask {
+  flex: none;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+  padding: 6px 10px;
+  border-bottom: 1px solid color-mix(in srgb, var(--agent) 50%, transparent);
+  background: #151d27; /* the notice card's surface */
+}
+.pane-ask[hidden] { display: none; }
+
+.pane-ask-text {
+  flex: 1 1 220px;
+  min-width: 0;
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+.pane-ask-text strong { color: var(--text); font-weight: 600; }
+
+/* Alone on its row, the actions sit on the right, where this surface puts them. */
+.pane-ask-actions { display: flex; flex: 0 0 auto; gap: 6px; margin-left: auto; }
+.pane-ask-actions .btn { height: 28px; min-height: 28px; padding: 0 10px; font-size: 11.5px; }
+
+/* Ask arrival: the row is there at once and the content arrives in place,
+   opacity 0 to 1 and 4px up to rest, 200ms, cubic-bezier(.2,.8,.2,1).
+   Reduced motion: immediate (the global rule above). */
+@keyframes pane-ask-in {
+  from { opacity: 0; transform: translateY(-4px); }
+  to { opacity: 1; transform: none; }
+}
+.pane-ask > * { animation: pane-ask-in 200ms cubic-bezier(.2, .8, .2, 1); }
+
+@media (pointer: coarse), (max-width: 699px) {
+  .pane-ask-actions .btn { height: 44px; min-height: 44px; padding: 0 13px; font-size: 12px; }
+}
+
+/* A tab holding an ask the person has not seen yet. */
+.tabstrip-item.has-ask .tabstrip-tab::before {
+  content: '';
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin-right: 6px;
+  border-radius: 50%;
+  background: var(--agent);
+  vertical-align: 1px;
 }

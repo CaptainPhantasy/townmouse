@@ -85,6 +85,13 @@ const TOOLS = [
     needs: 'pane id, state'
   },
   {
+    name: 'pane.request',
+    cli: 'panes pane request <pane-id> --level view|control [--message TEXT] [--timeout MS] [--no-wait]',
+    purpose: 'Ask the owner for access to one of the owner\'s panes. The ask appears on that pane, with your message, and the command waits for the answer. Use it when a refusal says the pane is Private or View only.',
+    needs: 'pane id, and the level you need',
+    returns: 'granted, declined, withdrawn, or still waiting when the timeout passes'
+  },
+  {
     name: 'browser.observe',
     cli: 'panes pane browser observe <pane-id> [--elements] [--max N]',
     purpose: 'Take a fresh screenshot with an observation label, and optionally a catalog of the controls on the page.',
@@ -213,17 +220,32 @@ const CAPABILITIES = [
   {
     id: 'workspace',
     granted: true,
-    summary: 'Create, read, and close workspace tabs and panes through the scoped pane token you already hold.'
+    summary: 'Use the workspace through the scoped pane token you already hold: create tabs, and open panes of your own. A pane an agent opened is every agent\'s to read and drive, including the Orchestrator pane.'
+  },
+  {
+    id: 'owner.panes',
+    granted: false,
+    summary: 'See, read or drive a pane the owner opened. Each is Private until the owner gives View only (read) or Allow control (read and drive); a Private pane appears in state as an empty shape. Every pane\'s state says what you have on it under agentAccess, and a refusal names the level and the pane.request command to ask for more.'
+  },
+  {
+    id: 'owner.surface',
+    granted: false,
+    summary: 'Close, resize, move or bring forward one of the owner\'s panes, or close a tab that holds one. These are the owner\'s whatever you were given on the pane.'
   },
   {
     id: 'browser.control',
     granted: true,
-    summary: 'Drive browser panes you create or that the owner has shared with control permission.'
+    summary: 'Drive browser panes you create or that the owner has given Allow control on.'
   },
   {
     id: 'browser.sharing',
     granted: false,
-    summary: 'Change a browser\'s sharing permission or reveal its access token. Only the owner page can do this; an agent token is refused.'
+    summary: 'Change a pane\'s agent access, or answer an ask. Only the owner page can do this; an agent token is refused.'
+  },
+  {
+    id: 'page.passwords',
+    granted: false,
+    summary: 'Read a password field\'s value. A catalog, an action\'s result and its focused-element report all return null with redacted: true for one, and it cannot be waited on. Typing into the field still works.'
   },
   {
     id: 'owner.page',
@@ -262,6 +284,9 @@ function buildGuide(options = {}) {
   lines.push('');
   lines.push('## Ground rules');
   lines.push('- Never activate or switch the owner\'s visible tab unless they asked you to.');
+  lines.push('- A pane the owner opened is the owner\'s. `panes state` says what you have on every pane (agentAccess); when it is not enough, ask with pane.request instead of working around it.');
+  lines.push('- To show the owner one of your own panes, report it with pane status and bring that pane forward with panes active.');
+  lines.push('- A password field takes your typing and never gives a value back. Do not look for one; wait on a selector or on page text.');
   lines.push('- A shell you start keeps running after you stop looking. Close the shells you start when the owner is done with them.');
   lines.push('- Prefer element refs from a fresh observation over coordinates.');
   lines.push('- A coordinate is only valid for the observation it came from; a stale one is refused.');

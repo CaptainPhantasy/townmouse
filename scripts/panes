@@ -38,7 +38,7 @@ async function call(method, suffix, body, base = api) {
 // Options that never take a value. Without this list, `--replace "text"` would
 // consume the text as the flag's value and clear the field instead of filling
 // it.
-const BOOLEAN_FLAGS = new Set(['replace', 'elements', 'activate', 'accept', 'dismiss', 'force', 'help']);
+const BOOLEAN_FLAGS = new Set(['replace', 'elements', 'activate', 'accept', 'dismiss', 'force', 'help', 'no-wait', 'cancel']);
 
 function args(list) {
   const out = { _: [] };
@@ -170,6 +170,55 @@ async function main() {
     if (options.since !== undefined) query.set('since', String(options.since));
     if (!query.toString()) throw new Error('pane wait requires --match, --regex, --idle, or --state.');
     print(await call('GET', `/panes/${paneId}/wait?${query.toString()}`));
+    return;
+  }
+  if (scope === 'pane' && action === 'request') {
+    // The one way an agent gets at one of the owner's panes: ask, and wait for
+    // the answer. The answer is the pane's own state, so this reads the same
+    // truth the owner's page shows.
+    const target = paneTarget(rest, 'pane request');
+    const paneId = target.paneId;
+    const options = args(target.rest);
+    if (options.cancel) {
+      print(await call('DELETE', `/panes/${paneId}/request-access`));
+      return;
+    }
+    const level = options.level || 'control';
+    if (!['view', 'control'].includes(level)) throw new Error('pane request requires --level view or control.');
+    await call('POST', `/panes/${paneId}/request-access`, { level, message: options.message });
+    const rank = { private: 0, view: 1, control: 2 };
+    const readPane = async () => {
+      const state = await call('GET', '/state');
+      for (const tab of state.tabs || []) {
+        const pane = (tab.panes || []).find((candidate) => candidate.id === paneId);
+        if (pane) return pane;
+      }
+      return null;
+    };
+    const deadline = Date.now() + Math.max(0, Number(options.timeout) || 120000);
+    let answered = 'waiting';
+    let pane = await readPane();
+    for (;;) {
+      const has = pane && pane.agentAccess ? rank[pane.agentAccess.level] || 0 : 0;
+      if (pane && has >= rank[level]) { answered = 'granted'; break; }
+      if (!pane || !pane.accessRequest) { answered = 'declined'; break; }
+      if (options['no-wait'] || Date.now() >= deadline) break;
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+      pane = await readPane();
+    }
+    print({
+      paneId,
+      requested: level,
+      answered,
+      agentAccess: pane ? pane.agentAccess : null,
+      // While the ask waits, this says until when.
+      accessRequest: pane && pane.accessRequest ? pane.accessRequest : null,
+      note: answered === 'granted' ? 'The owner gave access. It lasts until the owner changes it or the server restarts.'
+        : answered === 'declined' ? 'The owner dismissed the ask, or it expired unanswered. Finish without this pane; do not ask again at once.'
+          : 'The owner has not answered yet. Run the command again to keep waiting.'
+    });
+    if (answered === 'waiting') process.exitCode = 3;
+    else if (answered === 'declined') process.exitCode = 5;
     return;
   }
   if (scope === 'guide') {
@@ -420,6 +469,9 @@ async function main() {
                             [--since OFFSET] [--timeout MS]
   panes pane status <pane-id> --state working|blocked|idle|done|unknown [--message TEXT]
   panes pane dialog <pane-id> --accept|--dismiss [--text VALUE]
+  panes pane request <pane-id> [--level view|control] [--message TEXT] [--timeout MS] [--no-wait]
+                                            Ask the owner for access to one of their panes, and wait
+                                            for the answer. --cancel withdraws the ask.
 
   Browser control (pane ids may be omitted inside a Townmouse pane):
   panes pane browser observe <pane-id> [--elements] [--max N] [--image-file PATH]
@@ -447,7 +499,12 @@ async function main() {
   panes session activate <session>          Moves the owner's view; only when they asked.
   panes session close <session>             Ends the shell. It cannot be undone.
 
-Exit codes: 0 done, 1 failed/missing, 3 still running, 4 stale target.
+Exit codes: 0 done, 1 failed/missing, 3 still running or still waiting, 4 stale target,
+            5 the owner declined the request.
+Who may do what: a pane you open is every agent's to use, and so is the Orchestrator pane.
+A pane the owner opened is Private until the owner gives View only (you can read it) or
+Allow control (you can read and drive it). 'panes state' says what you have on each pane
+under agentAccess. A password field takes your typing and never returns its value.
 Environment: TOWNMOUSE_API, TOWNMOUSE_TOKEN, TOWNMOUSE_TAB_ID, TOWNMOUSE_PANE_ID.`);
     return;
   }
@@ -459,6 +516,9 @@ Environment: TOWNMOUSE_API, TOWNMOUSE_TOKEN, TOWNMOUSE_TAB_ID, TOWNMOUSE_PANE_ID
   }
   if (scope === 'tab') {
     if (action === 'list') { const s = await call('GET', '/state'); print(s.tabs); return; }
+    // createdBy is what older servers read to learn who was asking. A current
+    // server ignores it and decides from the key: the token makes this the
+    // agent's tab either way.
     if (action === 'create') { print(await call('POST', '/tabs', { title: a.title, activate: a.activate === true, createdBy: 'agent' })); return; }
     if (action === 'close') { print(await call('DELETE', `/tabs/${a._[0]}`)); return; }
   }

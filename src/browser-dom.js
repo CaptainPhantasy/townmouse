@@ -415,7 +415,7 @@ async function resolveRef(page, ref) {
   return null;
 }
 
-// Cheap position read for the per-second viewer snapshot. The full layout
+// Cheap position read for a picture taken for a viewer on request. The full layout
 // signature is only needed when deciding whether a target is stale.
 async function scrollPosition(page) {
   try {

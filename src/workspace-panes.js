@@ -789,10 +789,15 @@ function installWorkspacePanes(app, browserWorkspace, options = {}) {
     const browser = await browserWorkspace.respondDialog(pane.browserId, req.body.action, req.body.text);
     res.json(browser);
   }));
+  // A viewer sends `watch`: `watch=1` while its pane is on screen (the request
+  // waits for the next picture, up to `wait` ms), `watch=0` for its title,
+  // address and page prompt only. Without `watch` a picture is taken for the
+  // caller there and then; an agent's `observe` takes its own, separately.
   app.get('/api/panes/panes/:id/browser/snapshot', auth, route(async (req, res) => {
     const pane = panes.get(req.params.id);
     if (!pane || pane.kind !== 'browser') { res.status(400).json({ error: 'Browser pane required.' }); return; }
-    const snap = await browserWorkspace.snapshot(pane.browserId);
+    const snap = await browserWorkspace.snapshot(pane.browserId, browserWorkspace.viewerRequest(req, res));
+    if (!snap) return; // The viewer went away while its request waited.
     pane.url = snap.url;
     if (!pane.titleLocked) pane.title = snap.title || pane.title;
     res.json(snap);

@@ -11,6 +11,66 @@ const MAX_OBSERVATIONS = 20;
 const MAX_REF_RECORDS = 4000;
 const MAX_ACTION_TEXT = 10000;
 
+// ── Pictures for someone watching a page ────────────────────────────────────
+//
+// The numbers come from measuring this Chrome on a desktop-class machine: one
+// 1280x800 picture of a page with real content costs about 0.6 ms of Chrome's
+// time to encode, and a picture asked for one by one (Page.captureScreenshot)
+// takes 65 to 85 ms, so twelve to fifteen a second at the very most. Chrome
+// pushing its own pictures (Page.startScreencast) reaches 60 a second if
+// unheld, so the pace is set here rather than left to Chrome.
+const PICTURE_QUALITY = 75;
+const PICTURE_PERIOD_MS = 1000 / 30; // one pane: thirty pictures a second
+const ALL_PICTURES_PERIOD_MS = 1000 / 48; // every pane together: forty-eight
+// Right after an action on the page the next picture is not held back, so the
+// person sees what they did at once. This is the closest two of those may be.
+const HURRY_PERIOD_MS = 1000 / 60;
+// A viewer renews this with every request. When it runs out, nobody is looking
+// and the screencast stops, whether or not the viewer said goodbye.
+const VIEW_LEASE_MS = 1500;
+// Viewer requests waiting for a picture hold a connection each. The same count
+// terminal streams allow, so two of a browser's six stay free for input.
+const WAITING_VIEWERS_MAX = 4;
+const PICTURE_WAIT_MAX_MS = 2000;
+// A screencast that has sent nothing by then is treated as not working, and
+// pictures are taken one by one instead until it is tried again. A stream
+// cannot start while its page is still opening, which is exactly when a new
+// pane gets its first look, so the retry is quick.
+const CAST_GRACE_MS = 600;
+const CAST_RETRY_MS = 500;
+// What Chrome answers a page command with while the page is still opening.
+const OPENING_PAGE = /Not attached to an active page/;
+const OPENING_PAGE_RETRY_MS = 50;
+const OPENING_PAGE_WAIT_MS = 2000;
+// With no usable picture in hand (a first look, just after a resize), this is
+// how long Chrome's own next picture is given before one is taken instead. It
+// normally comes within 30 ms; a capture takes 65 to 85.
+const PICTURE_GRACE_MS = 300;
+// Title and history are read from the page at most this often for a viewer.
+const METADATA_PERIOD_MS = 1000;
+
+// The pixel size of a JPEG, read from its own header. A picture is labelled
+// with this and never with what the viewport is believed to be at the time.
+function jpegSize(buffer) {
+  let offset = 2;
+  while (offset + 9 < buffer.length) {
+    if (buffer[offset] !== 0xff) { offset += 1; continue; }
+    const marker = buffer[offset + 1];
+    if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
+      return { height: buffer.readUInt16BE(offset + 5), width: buffer.readUInt16BE(offset + 7) };
+    }
+    offset += 2 + buffer.readUInt16BE(offset + 2);
+  }
+  return null;
+}
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// A page read that must not hold a response: the page may be mid-navigation.
+async function promptly(promise, ms, fallback) {
+  return Promise.race([promise, sleep(ms).then(() => fallback)]);
+}
+
 // Action result statuses. These distinguish "the instruction was received" from
 // "the instruction happened", which is the point of the assessment.
 const STATUS = {
@@ -38,6 +98,10 @@ function installBrowserWorkspace(app) {
   let browserPromise;
   let opening = 0;
   let observationCounter = 0;
+  // Shared by every pane: when the last picture of any pane was due, and how
+  // many viewer requests are holding a connection while they wait.
+  let lastPictureAt = 0;
+  let waitingViewers = 0;
 
   const resolveEngine = () => resolveChrome();
   const engineStatus = () => {
@@ -69,6 +133,7 @@ function installBrowserWorkspace(app) {
           browserPromise = null;
           // Every session belonged to the dead browser. Clearing the map lets
           // the UI reconcile instead of offering unclosable ghost tabs.
+          for (const s of sessions.values()) settlePictures(s);
           sessions.clear();
         });
         return browser;
@@ -220,6 +285,8 @@ function installBrowserWorkspace(app) {
     } catch (error) {
       deny(`The page dialog could not be answered: ${error.message}`, 409);
     }
+    // The page can draw again from here on; a viewer should see it at once.
+    hurryCast(s);
     return describe(s);
   }
 
@@ -424,6 +491,22 @@ function installBrowserWorkspace(app) {
       fixedWidth: 1280,
       fixedHeight: 800,
       queue: Promise.resolve(),
+      // One protocol session for the page, made on first use.
+      cdp: null,
+      // The newest picture of the page, with the size it really has in pixels.
+      frame: null,
+      frameSeq: 0,
+      // Who is watching: a lease renewed by each viewer request, and Chrome's
+      // own picture stream while it holds.
+      viewLease: 0,
+      viewTimer: null,
+      cast: null,
+      castFailedAt: 0,
+      // Viewer requests waiting for the next picture.
+      waiters: new Set(),
+      titleAt: 0,
+      history: { canGoBack: false, canGoForward: false },
+      historyAt: 0,
       ...fields
     };
   }
@@ -482,77 +565,403 @@ function installBrowserWorkspace(app) {
     }
   }
 
+  // One protocol session per page for its whole life. It used to be made and
+  // detached around every picture, which was pure overhead.
+  function cdpSession(s) {
+    if (!s.cdp) {
+      const pending = s.page.createCDPSession().then((client) => {
+        client.on('disconnected', () => {
+          if (s.cdp === pending) s.cdp = null;
+          if (s.cast && s.cast.client === client) { clearTimeout(s.cast.timer); s.cast = null; }
+        });
+        return client;
+      });
+      pending.catch(() => { if (s.cdp === pending) s.cdp = null; });
+      s.cdp = pending;
+    }
+    return s.cdp;
+  }
+
   async function historyState(s) {
-    let client = null;
     try {
-      client = await s.page.createCDPSession();
-      const history = await client.send('Page.getNavigationHistory');
+      const client = await cdpSession(s);
+      const history = await client.send('Page.getNavigationHistory', {}, { timeout: 2000 });
       return {
         canGoBack: Number(history.currentIndex) > 0,
         canGoForward: Number(history.currentIndex) < (history.entries || []).length - 1
       };
     } catch (_) {
-      return { canGoBack: false, canGoForward: false };
-    } finally {
-      if (client) await client.detach().catch(() => {});
+      return { ...s.history };
     }
   }
 
   async function capture(s) {
-    const client = await s.page.createCDPSession();
-    try {
-      return await client.send('Page.captureScreenshot', { format: 'jpeg', quality: 75, captureBeyondViewport: false }, { timeout: 10000 });
-    } finally {
-      await client.detach().catch(() => {});
-    }
+    const client = await cdpSession(s);
+    return client.send('Page.captureScreenshot', { format: 'jpeg', quality: PICTURE_QUALITY, captureBeyondViewport: false }, { timeout: 10000 });
   }
 
   async function refreshTitle(s) {
-    try { s.title = await s.page.title(); } catch (_) { /* page gone */ }
+    try { s.title = await promptly(s.page.title(), 1500, s.title); } catch (_) { /* page gone */ }
+  }
+
+  // ── The picture stream for someone watching ───────────────────────────────
+  //
+  // A person's viewer asks with `watch=1` while its pane is on screen. While
+  // such a request has arrived within VIEW_LEASE_MS, Chrome itself sends a
+  // picture each time the page repaints (Page.startScreencast): a still page
+  // costs nothing, and a changing one is shown as it changes. Agents never
+  // send `watch`; an observation is its own capture, when it is asked for.
+  //
+  // Chrome sends its next picture only once the last one is acknowledged, and
+  // an acknowledgement is held to one pane period and one all-panes period. So
+  // each pane is capped and all the panes together are capped. Measured: about
+  // 1.05 pictures for each acknowledgement once a stream is running. (In its
+  // first 150 ms a stream sends five or six pictures before that takes hold,
+  // and while an acknowledgement is held Chrome may have two more ready; that
+  // is Chrome's own doing, and bounded.) The picture itself is handed over the
+  // moment it arrives; only Chrome's leave to make the next one waits.
+  //
+  // A picture Chrome pushes can have been taken at any moment, including
+  // while the viewport is being changed. It is accepted only if its own pixel
+  // size is the viewport's, so a picture is never labelled with a size that is
+  // not its own and click mapping stays exact. Pictures taken on request still
+  // run inside the session queue, as before, and so never meet a resize.
+
+  const viewLeased = (s) => s.viewLease > Date.now();
+
+  const wakeViewers = (s) => { for (const waiter of [...s.waiters]) waiter.wake(); };
+
+  async function startCast(s) {
+    if (Date.now() - s.castFailedAt < CAST_RETRY_MS) return;
+    const client = await cdpSession(s);
+    if (s.cast || !viewLeased(s)) return;
+    const cast = { client, listener: null, timer: null, held: null, slot: 0, acked: 0, healthy: false, startedAt: Date.now() };
+    cast.listener = (event) => onCastFrame(s, cast, event);
+    s.cast = cast;
+    client.on('Page.screencastFrame', cast.listener);
+    try {
+      await client.send('Page.startScreencast', { format: 'jpeg', quality: PICTURE_QUALITY });
+    } catch (error) {
+      if (s.cast === cast) s.cast = null;
+      await detachCast(cast);
+      s.castFailedAt = Date.now();
+      throw error;
+    }
+  }
+
+  async function detachCast(cast) {
+    clearTimeout(cast.timer);
+    cast.client.off('Page.screencastFrame', cast.listener);
+    await cast.client.send('Page.stopScreencast').catch(() => {});
+  }
+
+  async function stopCast(s) {
+    const cast = s.cast;
+    s.cast = null;
+    if (cast) await detachCast(cast);
+  }
+
+  function onCastFrame(s, cast, event) {
+    if (s.cast !== cast) return;
+    const now = performance.now();
+    const acknowledge = () => {
+      if (s.cast !== cast) return;
+      cast.acked = performance.now();
+      cast.client.send('Page.screencastFrameAck', { sessionId: event.sessionId }).catch(() => {});
+    };
+    cast.healthy = true;
+    const size = jpegSize(Buffer.from(event.data, 'base64'));
+    if (!size || size.width !== s.width || size.height !== s.height) {
+      // Taken while the viewport was changing: not a picture of the page as it is.
+      acknowledge();
+      return;
+    }
+    // When Chrome may send its next picture. The pace applies to every picture
+    // it sends, whether or not this one is kept.
+    cast.slot = Math.max(now, cast.slot + PICTURE_PERIOD_MS, lastPictureAt + ALL_PICTURES_PERIOD_MS);
+    lastPictureAt = cast.slot;
+    if (cast.slot > now) {
+      cast.held = acknowledge;
+      cast.timer = setTimeout(() => { cast.timer = null; cast.held = null; acknowledge(); }, cast.slot - now);
+    } else {
+      acknowledge();
+    }
+    // The same picture as the one held (the stream's first, right after one
+    // was taken for a first look): nothing changed, and nothing is sent.
+    if (s.frame && s.frame.data === event.data) return;
+    s.frameSeq += 1;
+    s.frame = { seq: s.frameSeq, data: event.data, width: size.width, height: size.height, at: new Date().toISOString() };
+    wakeViewers(s);
+  }
+
+  // An action just happened on a page someone is watching. The picture whose
+  // acknowledgement is being held shows the page from before the action; let it
+  // through now so the next picture, the one with the action, is not kept
+  // waiting. The slot it was given stays taken, so the pane keeps its pace.
+  function hurryCast(s) {
+    const cast = s.cast;
+    if (!cast || !cast.timer) return;
+    const now = performance.now();
+    if (now - cast.acked < HURRY_PERIOD_MS) return;
+    clearTimeout(cast.timer);
+    cast.timer = null;
+    const release = cast.held;
+    cast.held = null;
+    if (release) release();
+  }
+
+  function leaseViewer(s) {
+    const lapsed = !viewLeased(s);
+    s.viewLease = Date.now() + VIEW_LEASE_MS;
+    clearTimeout(s.viewTimer);
+    s.viewTimer = setTimeout(() => {
+      s.viewTimer = null;
+      if (!viewLeased(s)) stopCast(s).catch(() => {});
+    }, VIEW_LEASE_MS + 100).unref?.();
+    if (s.cast) return Promise.resolve();
+    // Nobody was watching, so the picture held may be from any time since: the
+    // first request waits for a fresh one. With the lease still valid (the
+    // stream stopped for another reason) the picture is kept until one comes.
+    if (lapsed) s.frame = null;
+    return startCast(s).catch(() => {});
+  }
+
+  const castBroken = (s) => (s.cast
+    ? !s.cast.healthy && Date.now() - s.cast.startedAt > CAST_GRACE_MS
+    : viewLeased(s) && Date.now() - s.castFailedAt < CAST_RETRY_MS);
+
+  const currentPicture = (s) => (s.frame && s.frame.width === s.width && s.frame.height === s.height ? s.frame : null);
+
+  // End a wait when the viewer goes away or the page is gone.
+  function waitForPicture(s, wait, signal) {
+    if (signal?.aborted || waitingViewers >= WAITING_VIEWERS_MAX) return Promise.resolve('skipped');
+    return new Promise((resolve) => {
+      const waiter = {};
+      const finish = (outcome) => {
+        clearTimeout(timer);
+        s.waiters.delete(waiter);
+        signal?.removeEventListener('abort', aborted);
+        waitingViewers -= 1;
+        resolve(outcome);
+      };
+      waiter.wake = () => finish('picture');
+      const aborted = () => finish('aborted');
+      const timer = setTimeout(() => finish('timeout'), wait);
+      s.waiters.add(waiter);
+      waitingViewers += 1;
+      if (signal) signal.addEventListener('abort', aborted, { once: true });
+    });
+  }
+
+  // Everything about the page except the picture, for a viewer. The title and
+  // history are read from the page at most METADATA_PERIOD_MS, and never inside
+  // the session queue: a viewer must not wait behind an agent's slow navigation
+  // to be answered.
+  async function refreshMetadata(s) {
+    const now = Date.now();
+    if (now - s.titleAt < METADATA_PERIOD_MS && now - s.historyAt < METADATA_PERIOD_MS) return;
+    s.titleAt = now;
+    s.historyAt = now;
+    await Promise.all([
+      refreshTitle(s),
+      historyState(s).then((history) => { s.history = history; })
+    ]);
+  }
+
+  function describeForViewer(s, extra = {}) {
+    return {
+      ...describe(s),
+      ...s.history,
+      width: s.width,
+      height: s.height,
+      seq: s.frameSeq,
+      page: { ...currentPage(s), scrollX: null, scrollY: null, capturedAt: (s.frame && s.frame.at) || null, revision: s.revision },
+      ...extra
+    };
+  }
+
+  function pictureAnswer(s, picture) {
+    // A picture is not held back for a title read; the next answer carries it.
+    void refreshMetadata(s);
+    return describeForViewer(s, {
+      changed: true,
+      held: true,
+      image: picture.data,
+      width: picture.width,
+      height: picture.height,
+      seq: picture.seq,
+      page: { ...currentPage(s), width: picture.width, height: picture.height, scrollX: null, scrollY: null, capturedAt: picture.at, revision: s.revision }
+    });
+  }
+
+  // A picture taken on request, inside the session queue: the viewer's stream
+  // is left running. Stopping and restarting it for each capture was tried and
+  // is worse: every start costs a burst of five or six pictures in Chrome's
+  // first 150 ms. So a page has at most one capture out at a time and, once
+  // its stream is running, about one stream picture out for each
+  // acknowledgement; and an agent's capture never waits for a viewer's pictures.
+  async function takePicture(s) {
+    // A page that is still opening has nothing to take a picture of yet: a
+    // request that arrives then waits for the page instead of failing.
+    let taken = null;
+    for (const deadline = Date.now() + OPENING_PAGE_WAIT_MS; !taken; await sleep(OPENING_PAGE_RETRY_MS)) {
+      try {
+        taken = await capture(s);
+      } catch (error) {
+        if (!OPENING_PAGE.test(error.message) || Date.now() >= deadline) throw error;
+      }
+    }
+    lastPictureAt = performance.now();
+    const size = jpegSize(Buffer.from(taken.data, 'base64')) || { width: s.width, height: s.height };
+    s.frameSeq += 1;
+    s.frame = { seq: s.frameSeq, data: taken.data, width: size.width, height: size.height, at: new Date().toISOString() };
+    wakeViewers(s);
+    return s.frame;
+  }
+
+  // A picture taken on request. Runs in the session queue, so it never meets a
+  // viewport change. This is what an agent's `snapshot` and an old client get.
+  async function fullSnapshot(s, options = {}) {
+    // CDP screenshot waits for a JS dialog and times out. Keep the last
+    // frame, but return the dialog so the human/agent can answer it.
+    if (s.pendingDialog) {
+      const history = await historyState(s);
+      return {
+        ...describe(s),
+        ...history,
+        image: null,
+        width: s.width,
+        height: s.height,
+        seq: s.frameSeq,
+        changed: false,
+        dialog: s.dialog,
+        page: { ...currentPage(s), scrollX: 0, scrollY: 0 }
+      };
+    }
+    await s.page.bringToFront();
+    const picture = await takePicture(s);
+    await refreshTitle(s);
+    // A cheap position read: the full layout signature is only needed when
+    // deciding whether a coordinate target is still valid.
+    const info = await dom.scrollPosition(s.page);
+    return {
+      ...describe(s),
+      ...(await historyState(s)),
+      image: picture.data,
+      width: picture.width,
+      height: picture.height,
+      seq: picture.seq,
+      changed: true,
+      page: {
+        width: picture.width,
+        height: picture.height,
+        scrollX: info.scrollX,
+        scrollY: info.scrollY,
+        url: s.page.url(),
+        title: s.title || '',
+        capturedAt: picture.at,
+        revision: s.revision
+      },
+      ...(options.observation ? { observation: recordObservation(s, { scrollX: info.scrollX, scrollY: info.scrollY, layoutHash: info.hash }) } : {})
+    };
+  }
+
+  // How long to give Chrome's stream to bring a picture before one is taken.
+  // A stream that has not yet sent anything gets its start-up grace, no more.
+  function castPatience(s) {
+    const cast = s.cast;
+    if (!cast) return 0;
+    if (cast.healthy) return PICTURE_GRACE_MS;
+    return Math.max(0, Math.min(PICTURE_GRACE_MS, CAST_GRACE_MS - (Date.now() - cast.startedAt)));
+  }
+
+  async function viewerSnapshot(s, { watch, since, wait, signal }) {
+    const live = () => { if (sessions.get(s.id) !== s) deny('Browser pane no longer exists.', 404); };
+    live();
+    // A pane nobody can see: its title, address and page prompt only. No
+    // picture is taken and the stream is not started.
+    if (!watch) {
+      await refreshMetadata(s);
+      return describeForViewer(s, { changed: false, held: false });
+    }
+    await leaseViewer(s);
+    const deadline = Date.now() + wait;
+    let held = false;
+    for (;;) {
+      live();
+      if (signal?.aborted) return null;
+      if (s.pendingDialog) return describeForViewer(s, { changed: false, held: false, dialog: s.dialog });
+      const picture = currentPicture(s);
+      const left = deadline - Date.now();
+      if (!picture || castBroken(s)) {
+        // No picture of the page as it is now: a first look, or the viewport
+        // has just changed. Chrome's next one is quicker than a capture and is
+        // of the page as it is now, so give it a moment, then take one.
+        const patience = castBroken(s) ? 0 : castPatience(s);
+        if (left > 0 && patience > 0) {
+          const outcome = await waitForPicture(s, Math.min(left, patience), signal);
+          if (outcome === 'aborted') return null;
+          // No free waiting slot: take a picture now rather than ask the viewer to ask again with none in hand.
+          if (outcome !== 'skipped') continue;
+        }
+        // The all-panes pace holds for a picture taken one at a time too.
+        const turn = lastPictureAt + ALL_PICTURES_PERIOD_MS - performance.now();
+        if (turn > 0) await sleep(turn);
+        return enqueue(s, () => fullSnapshot(s));
+      }
+      if (since > s.frameSeq) since = -1; // The viewer has a picture of an earlier page.
+      if (picture.seq > since) return pictureAnswer(s, picture);
+      if (left <= 0) {
+        await refreshMetadata(s);
+        return describeForViewer(s, { changed: false, held });
+      }
+      // Do not wait past the moment a stream that has sent nothing would be
+      // given up on.
+      const grace = s.cast && !s.cast.healthy ? Math.max(0, s.cast.startedAt + CAST_GRACE_MS - Date.now()) : left;
+      const outcome = await waitForPicture(s, Math.min(left, grace), signal);
+      if (outcome === 'aborted') return null;
+      if (outcome === 'skipped') {
+        // Every waiting slot is taken (another viewer is holding it): answer
+        // now, saying so, and the viewer asks again shortly.
+        await refreshMetadata(s);
+        return describeForViewer(s, { changed: false, held: false });
+      }
+      // A picture came, or the wait ran out: look once more, then answer.
+      held = true;
+    }
+  }
+
+  // What a viewer's request asks for, and a way to learn that the viewer went
+  // away while it waited. `{}` for every other caller: an agent, or an old
+  // client, gets a picture taken for it there and then.
+  function viewerRequest(req, res) {
+    const watch = req.query.watch;
+    if (watch !== '0' && watch !== '1') return {};
+    const controller = new AbortController();
+    res.once('close', () => { if (!res.writableEnded) controller.abort(); });
+    return {
+      viewer: {
+        watch: watch === '1',
+        since: Math.max(-1, Math.floor(Number(req.query.since) || -1)),
+        wait: Math.max(0, Math.min(PICTURE_WAIT_MAX_MS, Number(req.query.wait) || 0))
+      },
+      signal: controller.signal
+    };
   }
 
   async function snapshotTab(id, options = {}) {
     const s = sessions.get(id);
     if (!s) deny('Browser pane no longer exists.', 404);
-    return enqueue(s, async () => {
-      // CDP screenshot waits for a JS dialog and times out. Keep the last
-      // frame, but return the dialog so the human/agent can answer it.
-      if (s.pendingDialog) {
-        return {
-          ...describe(s),
-          ...(await historyState(s)),
-          image: null,
-          width: s.width,
-          height: s.height,
-          dialog: s.dialog,
-          page: { ...currentPage(s), scrollX: 0, scrollY: 0 }
-        };
-      }
-      await s.page.bringToFront();
-      const captureResult = await capture(s);
-      await refreshTitle(s);
-      // A cheap position read: the full layout signature is only needed when
-      // deciding whether a coordinate target is still valid.
-      const info = await dom.scrollPosition(s.page);
-      return {
-        ...describe(s),
-        ...(await historyState(s)),
-        image: captureResult.data,
-        width: s.width,
-        height: s.height,
-        page: {
-          width: s.width,
-          height: s.height,
-          scrollX: info.scrollX,
-          scrollY: info.scrollY,
-          url: s.page.url(),
-          title: s.title || '',
-          capturedAt: new Date().toISOString(),
-          revision: s.revision
-        },
-        ...(options.observation ? { observation: recordObservation(s, { scrollX: info.scrollX, scrollY: info.scrollY, layoutHash: info.hash }) } : {})
-      };
-    });
+    if (options.viewer) return viewerSnapshot(s, { ...options.viewer, signal: options.signal });
+    return enqueue(s, () => fullSnapshot(s, options));
+  }
+
+  // Nothing of a page's picture stream outlives the page.
+  function settlePictures(s) {
+    clearTimeout(s.viewTimer);
+    s.viewLease = 0;
+    for (const waiter of [...s.waiters]) waiter.wake();
+    stopCast(s).catch(() => {});
   }
 
   /**
@@ -570,6 +979,9 @@ function installBrowserWorkspace(app) {
       } else {
         await s.page.bringToFront();
         image = (await capture(s)).data;
+        // An agent's capture is never made to wait for a viewer's pictures,
+        // but it is counted against every pane's allowance.
+        lastPictureAt = performance.now();
         history = await historyState(s);
       }
       await refreshTitle(s);
@@ -653,6 +1065,7 @@ function installBrowserWorkspace(app) {
       // Read the title *after* the navigation. Returning the new address with
       // the previous page's title was the bug reported in the assessment.
       await refreshTitle(s);
+      hurryCast(s);
       return describe(s);
     });
   }
@@ -966,7 +1379,11 @@ function installBrowserWorkspace(app) {
       // caller's grant inside the queue so a revoked token cannot execute a
       // side effect it was authorized for moments earlier.
       if (typeof options.authorize === 'function') options.authorize();
-      return performAction(s, action, data);
+      return performAction(s, action, data).then((outcome) => {
+        // The picture being held back is from before the action.
+        hurryCast(s);
+        return outcome;
+      });
     });
   }
 
@@ -1048,6 +1465,8 @@ function installBrowserWorkspace(app) {
         s.width = s.fixedWidth;
         s.height = s.fixedHeight;
         await s.page.setViewport({ width: s.width, height: s.height });
+        // A viewer waiting for a picture now needs one of the new size.
+        wakeViewers(s);
       } else {
         s.sizing = 'fit';
       }
@@ -1060,6 +1479,7 @@ function installBrowserWorkspace(app) {
     if (!s) return false;
     clearTimeout(s.dialogTimer);
     sessions.delete(id);
+    settlePictures(s);
     await s.context.close();
     return true;
   }
@@ -1078,6 +1498,8 @@ function installBrowserWorkspace(app) {
       s.width = Math.max(320, Math.min(1920, Math.round(Number(width) || 1280)));
       s.height = Math.max(240, Math.min(1200, Math.round(Number(height) || 800)));
       await s.page.setViewport({ width: s.width, height: s.height });
+      // A viewer waiting for a picture now needs one of the new size.
+      wakeViewers(s);
       return { width: s.width, height: s.height, sizing: s.sizing };
     });
   }
@@ -1147,7 +1569,8 @@ function installBrowserWorkspace(app) {
 
   app.get('/api/browser/:id/snapshot', route(async (req, res) => {
     session(req); // Permission check before the expensive capture.
-    const snapshot = await snapshotTab(req.params.id);
+    const snapshot = await snapshotTab(req.params.id, viewerRequest(req, res));
+    if (!snapshot) return; // The viewer went away while its request waited.
     session(req); // Recheck grants after asynchronous work.
     res.json(snapshot);
   }));
@@ -1213,11 +1636,13 @@ function installBrowserWorkspace(app) {
     const s = session(req);
     clearTimeout(s.dialogTimer);
     sessions.delete(s.id);
+    settlePictures(s);
     await s.context.close();
     res.json({ closed: true });
   }));
 
   const closeAll = async () => {
+    for (const s of sessions.values()) settlePictures(s);
     sessions.clear();
     if (browserPromise) await (await browserPromise).close();
   };
@@ -1226,6 +1651,7 @@ function installBrowserWorkspace(app) {
     closeAll,
     create: createTab,
     snapshot: snapshotTab,
+    viewerRequest,
     observe: observeTab,
     elements: elementsTab,
     content: contentTab,

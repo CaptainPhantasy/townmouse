@@ -155,6 +155,14 @@ and open shadow roots. Each action returns a `status` (`completed`, `missing`,
 wait is bounded. In `fixed` sizing the owner's viewer scales the picture instead
 of rearranging the page.
 
+None of this depends on whether anyone is looking at the pane. The owner's view
+of a browser pane is pictured up to 30 times a second while the pane is on
+screen and the page is changing, and not at all while it cannot be seen; that
+is described under "Pictures" in
+[browser-workspace.md](browser-workspace.md). An agent's `observe` is its own
+capture: it does not start that stream, it is not made to wait behind it, and
+an agent at work is never taken for a viewer.
+
 `pane create` defaults to `TOWNMOUSE_TAB_ID` when `--tab` is omitted. It also
 accepts `--cwd` and `--title`. `tab create` accepts `--activate` when the new
 tab should become active; without it, the CLI creates the tab without moving the
@@ -211,6 +219,13 @@ the owner workspace.
 - Resize is `POST /api/panes/panes/<pane-id>/resize`. Terminal columns are
   clamped to 20-400 and rows to 5-200. Browser panes set a viewport clamped to
   320-1920 by 240-1200.
+- A browser pane's picture is `GET /api/panes/panes/<pane-id>/browser/snapshot`.
+  Without query parameters a picture is taken for the caller there and then
+  (an agent's `observe` takes its own, separately). The owner's page sends
+  `watch=1&since=<seq>&wait=<ms>` while the pane is on screen (the request waits
+  up to `wait` ms for the next picture; the answer carries `changed` and `seq`,
+  and a picture only when there is a new one) and `watch=0` while the pane
+  cannot be seen (title, address and page prompt only, no picture).
 - `POST /api/panes/panes/<pane-id>/start` spawns a deferred terminal at the
   measured cols/rows; the UI creates terminals with `start:false` so the first
   prompt is laid out at the visible width.

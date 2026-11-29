@@ -313,7 +313,10 @@ name, value, state, and box, across cross-origin frames and open shadow roots.
 Coordinate clicks still work. Every action reports completed, missing,
 wrong-kind, failed, stale, or unconfirmed, and a target from a changed page is
 refused with "look again". `pane text` reads the page's visible text and says
-when it was cut short.
+when it was cut short. The owner's view of a browser pane is refreshed quickly
+only while someone can see it (up to 30 pictures a second while the page is
+changing) and not at all while they cannot; an agent's `observe` is its own
+capture and does not depend on that.
 
 Status is three separate facts, not one badge: the program is running or exited;
 the agent last reported a state (with the age of that report); and the last

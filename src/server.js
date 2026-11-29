@@ -83,7 +83,23 @@ const RAPID_EXIT_MS = 1500;
 const MAX_RAPID_RESPAWNS = 5;
 const RESPAWN_BASE_MS = 100;
 const RESPAWN_MAX_MS = 5000;
+// The shell's recent output is kept so that every rejoin can show it: the
+// most recent RESUME_BUFFER_MAX characters (measured 2026-11-29: rebuilding a
+// replay from that much costs about 20 ms on the server). Eviction is done in
+// batches of about RESUME_BUFFER_EVICTION so it runs once per that much output
+// rather than on every piece the terminal engine delivers. Small pieces are
+// gathered into blocks of about RESUME_BLOCK.
 const RESUME_BUFFER_MAX = 512 * 1024;
+const RESUME_BUFFER_EVICTION = 64 * 1024;
+const RESUME_BLOCK = 16 * 1024;
+// When eviction cuts a line, the rest of that line is dropped, up to this far.
+const RESUME_LINE_TRIM_MAX = 4096;
+// Instructions in a shell's output that do something on the page as soon as
+// they are shown: OSC 52 sets the clipboard, OSC 777 raises a notification.
+// They act the first time their output is shown. Output is now replayed at
+// every rejoin, so a replay of output shown before must not carry them, or
+// every rejoin would overwrite the clipboard with something old.
+const SIDE_EFFECT_SEQUENCE = /\x1b\](?:52;[cCsS];[A-Za-z0-9+/=]*|777;[^\x07\x1b]*)(?:\x07|\x1b\\)/g;
 
 // ─── In-memory state ──────────────────────────────────────────────────────────
 
@@ -154,7 +170,16 @@ function newSessionRecord(ws, createdBy = 'human') {
     processExited: false,
     ws,
     startedAt: null,
-    outputBuffer: '',
+    // The shell's recent output, kept for every rejoin (see bufferOutput).
+    // `outputChars` counts all of it ever, so the retained part starts at
+    // outputChars - outputBuffered.
+    outputBlocks: [],
+    outputPieces: [],
+    outputPending: 0,
+    outputBuffered: 0,
+    // Output before this offset, counted like `outputChars`, has been shown
+    // to a viewer, live or in a replay. See withoutRepeatedEffects.
+    shownUpTo: 0,
     lastCols: 120,
     lastRows: 40,
     lastDataCols: null,
@@ -314,14 +339,107 @@ function sendToSession(session, payload) {
 
 // ─── Output ring buffer ──────────────────────────────────────────────────────
 
-/** Append PTY output to the session ring, evicting from the head when capped. */
+/** Where the next line starts at or after `from`; `from` when no line ends
+ *  within RESUME_LINE_TRIM_MAX. */
+function lineStartAt(text, from) {
+  const end = text.indexOf('\n', from);
+  return end >= 0 && end < from + RESUME_LINE_TRIM_MAX ? end + 1 : from;
+}
+
+/**
+ * Forget the resize markers that fell out of the ring. Of those before the
+ * retained output only the last still matters: it is the width that output
+ * starts at. Markers are recorded in order, so this stops at that one.
+ * @param {Session} session
+ * @param {number} start  Offset, from the shell's first character, of the
+ *   first retained character.
+ */
+function pruneResizeMarkers(session, start) {
+  const markers = session.resizeMarkers;
+  let drop = 0;
+  while (drop < markers.length - 1 && markers[drop + 1].at <= start) drop += 1;
+  if (drop > 0) markers.splice(0, drop);
+}
+
+/**
+ * Append PTY output to the session's ring: the most recent output, at most
+ * RESUME_BUFFER_MAX characters, kept for every rejoin.
+ *
+ * The terminal engine delivers small pieces (measured 2026-11-29: 30 to 60
+ * characters is typical and none is longer than 1024), so pieces are gathered
+ * into blocks and blocks are evicted in batches. Buffering is then a
+ * constant-time append per piece. The ring used to be one string cut on every
+ * append once full, about a tenth of a millisecond a time, which held a busy
+ * shell nobody was watching to about ten thousand pieces a second; and a rejoin
+ * used to empty it, so a second rejoin showed only what was printed since.
+ *
+ * Offsets in `outputChars` and `resizeMarkers` count from the shell's first
+ * character and never reset. The retained output is the tail that ends at
+ * `outputChars` and is `outputBuffered` long, and always begins at a line
+ * start.
+ * @param {Session} session
+ * @param {string} data
+ */
 function bufferOutput(session, data) {
-  session.outputBuffer += data;
-  if (session.outputBuffer.length > RESUME_BUFFER_MAX) {
-    // Keep only the tail beyond the cap so the most recent output survives.
-    const over = session.outputBuffer.length - RESUME_BUFFER_MAX;
-    session.outputBuffer = session.outputBuffer.slice(over);
+  const buffered = session.outputBuffered + data.length;
+  session.outputBuffered = buffered;
+  session.outputPieces.push(data);
+  session.outputPending += data.length;
+  if (session.outputPending >= RESUME_BLOCK || buffered > RESUME_BUFFER_MAX) {
+    session.outputBlocks.push(session.outputPieces.join(''));
+    session.outputPieces.length = 0;
+    session.outputPending = 0;
   }
+  if (buffered <= RESUME_BUFFER_MAX) return;
+
+  // Over the cap. Whole blocks go first, until less than a block above the low
+  // mark, so the next eviction is that far away. One block is always kept.
+  const low = RESUME_BUFFER_MAX - RESUME_BUFFER_EVICTION;
+  const blocks = session.outputBlocks;
+  let kept = buffered;
+  while (blocks.length > 1 && kept - blocks[0].length >= low) {
+    kept -= blocks[0].length;
+    blocks.shift();
+  }
+  // The head block now begins part way through a line. Start where the next
+  // one begins, so a rejoin does not open on a fragment of a line or inside an
+  // escape sequence. A lone low surrogate is never left at the head.
+  const head = blocks[0];
+  const from = Math.min(head.length, Math.max(0, kept - low));
+  let cut = Math.min(head.length, lineStartAt(head, from));
+  if (cut < head.length) {
+    const code = head.charCodeAt(cut);
+    if (code >= 0xDC00 && code <= 0xDFFF) cut += 1;
+  }
+  if (cut > 0) {
+    blocks[0] = head.slice(cut);
+    kept -= cut;
+  }
+  session.outputBuffered = kept;
+  pruneResizeMarkers(session, session.outputChars - kept);
+}
+
+/** The retained output of `session` as one string: the tail of what it printed. */
+function bufferedOutput(session) {
+  const blocks = session.outputPieces.length
+    ? session.outputBlocks.concat([session.outputPieces.join('')])
+    : session.outputBlocks;
+  return blocks.length === 1 ? blocks[0] : blocks.join('');
+}
+
+/**
+ * `raw` without the side-effecting instructions (see SIDE_EFFECT_SEQUENCE) of
+ * the part that was shown before. The rest is replayed as it was, so an
+ * instruction in output nobody has seen yet still acts when it is first shown.
+ * @param {Session} session
+ * @param {string} raw  The retained output
+ * @param {number} rawStart  Where `raw` begins, counted like `outputChars`
+ * @returns {string}
+ */
+function withoutRepeatedEffects(session, raw, rawStart) {
+  const shown = session.shownUpTo - rawStart;
+  if (shown <= 0) return raw;
+  return raw.replace(SIDE_EFFECT_SEQUENCE, (sequence, at) => (at < shown ? '' : sequence));
 }
 
 // ─── PTY helpers ────────────────────────────────────────────────────────────
@@ -446,7 +564,10 @@ function wirePtyToSession(ptyProcess, session) {
     // Always buffer so a subsequent resume can replay this output.
     bufferOutput(session, data);
     if (!session.sessionActive) return;
-    sendToSession(session, { type: 'output', data });
+    if (sendToSession(session, { type: 'output', data })) {
+      // Shown live, so whatever it instructs the page to do has been done.
+      session.shownUpTo = session.outputChars;
+    }
   });
 
   ptyProcess.once('exit', (code) => {
@@ -569,7 +690,12 @@ function spawnShell(session, cwd) {
  */
 function resumeSession(target, ws, dims, previous) {
   const { id } = target;
-  const bufferedBytes = target.outputBuffer ? target.outputBuffer.length : 0;
+  // The recent output is replayed to this page and kept. The shell will be
+  // rejoined again (a switch, a reload, a window opened anew) and must show the
+  // same thing each time. It used to be handed over and cleared here, so the
+  // second rejoin found nothing but what was printed since the first, which
+  // read as "my session is gone".
+  const raw = bufferedOutput(target);
   // The buffer was produced at the old PTY width. Replay it into an xterm set
   // to those dimensions, then fit the client to the new viewport. Replaying
   // old cursor-addressed output at a new width splits words and loses lines.
@@ -615,12 +741,12 @@ function resumeSession(target, ws, dims, previous) {
     rows: replayRows
   });
 
-  if (target.outputBuffer) {
-    const raw = target.outputBuffer;
-    target.outputBuffer = '';
+  if (raw) {
+    // Markers count from the shell's first character; the retained output
+    // begins this far in.
+    const rawStart = target.outputChars - raw.length;
     let buf = raw;
     if (transcript) {
-      const rawStart = Math.max(0, target.outputChars - raw.length);
       let initial = { cols: replayCols };
       const segments = [];
       for (const marker of target.resizeMarkers) {
@@ -631,7 +757,14 @@ function resumeSession(target, ws, dims, previous) {
       }
       segments.unshift({ at: 0, cols: initial.cols });
       buf = replayTranscript(raw, segments).replace(/\n/g, '\r\n');
+    } else {
+      // A transcript has no control codes. A raw replay keeps the colours and
+      // cursor addressing, and with them any instruction to set the clipboard
+      // or raise a notification, which must not act a second time.
+      buf = withoutRepeatedEffects(target, raw, rawStart);
     }
+    // Shown now, either way.
+    target.shownUpTo = target.outputChars;
     // Send in chunks to avoid a single oversized WS frame.
     const CHUNK = 16 * 1024;
     for (let i = 0; i < buf.length; i += CHUNK) {
@@ -660,7 +793,7 @@ function resumeSession(target, ws, dims, previous) {
     catch (e) { warn(id, 'resume resize failed', { err: e.message }); }
   }
 
-  info(id, 'Session resumed', { bufferedBytes, replayCols, replayRows, cols: dims.cols, rows: dims.rows });
+  info(id, 'Session resumed', { replayChars: raw.length, transcript, replayCols, replayRows, cols: dims.cols, rows: dims.rows });
 }
 
 // ─── Speech-to-text helpers ─────────────────────────────────────────────────

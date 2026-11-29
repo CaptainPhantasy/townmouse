@@ -37,7 +37,7 @@
     "test:voice": "scripts/node-runtime.sh exec tests/voice-input.test.js",
     "test:responsive": "scripts/node-runtime.sh exec tests/responsive-test.js",
     "test:workspace": "scripts/node-runtime.sh exec tests/workspace-journeys.cjs",
-    "test:ui": "scripts/node-runtime.sh exec tests/ui-surfaces.test.cjs && scripts/node-runtime.sh exec tests/owner-recovery.test.cjs && scripts/node-runtime.sh exec tests/pane-stability.test.cjs && scripts/node-runtime.sh exec tests/browser-picture-rate.test.cjs && npm run test:sessions",
+    "test:ui": "scripts/node-runtime.sh exec tests/ui-surfaces.test.cjs && scripts/node-runtime.sh exec tests/owner-recovery.test.cjs && scripts/node-runtime.sh exec tests/pane-stability.test.cjs && scripts/node-runtime.sh exec tests/browser-picture-rate.test.cjs && scripts/node-runtime.sh exec tests/resume-replay.test.cjs && npm run test:sessions",
     "test:sessions": "scripts/node-runtime.sh exec tests/session-row.test.cjs",
     "postinstall": "sh scripts/prepare-native.sh",
     "test:security": "node --test tests/request-boundary.test.js tests/request-boundary-integration.test.js",

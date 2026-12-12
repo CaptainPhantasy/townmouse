@@ -34,6 +34,17 @@ const STATUS_HTTP = {
   unconfirmed: 200
 };
 
+/**
+ * Whether a pid still exists. Permission is not absence: a live process owned
+ * by another user refuses the signal with EPERM, and treating that as "gone"
+ * would let two servers share one browser.
+ */
+function pidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try { process.kill(pid, 0); return true; }
+  catch (error) { return error.code === 'EPERM'; }
+}
+
 function installBrowserWorkspace(app) {
   const humanKey = crypto.randomBytes(32).toString('hex');
   const MAX_BROWSER_TABS = 32;
@@ -78,10 +89,12 @@ function installBrowserWorkspace(app) {
       await fs.promises.mkdir(profile, { recursive: true });
     } catch (_) { /* the launch below reports a usable error */ }
 
+    activeProfile = profile;
     const owner = await readOwner(profile);
     if (owner && owner.pid !== process.pid && pidAlive(owner.pid)) {
       profile = `${profile}-${process.env.PORT || 'alt'}`;
       try { await fs.promises.mkdir(profile, { recursive: true }); } catch (_) { /* reported at launch */ }
+      activeProfile = profile;
     }
 
     const port = await runningDebugPort(profile);
@@ -117,7 +130,11 @@ function installBrowserWorkspace(app) {
   // again on every restart, which is the failure this change exists to remove.
   // The agent's cookies are saved into the profile and restored into each new
   // agent context. Human tabs are never saved and never seeded from this file.
-  const agentSessionPath = () => path.join(profileDir(), 'agent-session.json');
+  // The directory this instance actually launched against, which differs from
+  // the shared default when another server owns it.
+  let activeProfile = null;
+  const currentProfile = () => activeProfile || profileDir();
+  const agentSessionPath = () => path.join(currentProfile(), 'agent-session.json');
 
   const readAgentSession = async () => {
     try {
@@ -127,9 +144,8 @@ function installBrowserWorkspace(app) {
   };
 
   const writeAgentSession = async (cookies) => {
-    if (!cookies.length) return;
     try {
-      await fs.promises.mkdir(profileDir(), { recursive: true });
+      await fs.promises.mkdir(currentProfile(), { recursive: true });
       await fs.promises.writeFile(
         agentSessionPath(),
         JSON.stringify({ savedAt: new Date().toISOString(), cookies })
@@ -158,13 +174,19 @@ function installBrowserWorkspace(app) {
 
   const saveAgentSession = async (s) => {
     try {
-      const fresh = await exportCookies(s.page);
-      if (!fresh.length) return;
-      const existing = await readAgentSession();
-      // Merge, so closing one agent tab does not discard another's logins.
+      // The tab's own view is authoritative. A cookie the tab deleted is absent
+      // from it, so writing the union of the live agent tabs drops that cookie
+      // instead of restoring a session the agent has already left. A new tab is
+      // seeded from the saved jar, so its view still carries those logins.
       const byKey = new Map();
-      for (const c of existing) byKey.set(c.name + '|' + c.domain + '|' + c.path, c);
-      for (const c of fresh) byKey.set(c.name + '|' + c.domain + '|' + c.path, c);
+      const add = (list) => {
+        for (const c of list) byKey.set(c.name + '|' + c.domain + '|' + c.path, c);
+      };
+      add(await exportCookies(s.page));
+      for (const other of sessions.values()) {
+        if (other.id === s.id || other.kind !== 'agent') continue;
+        add(await exportCookies(other.page));
+      }
       await writeAgentSession([...byKey.values()]);
     } catch (_) { /* best effort */ }
   };
@@ -177,11 +199,6 @@ function installBrowserWorkspace(app) {
   const readOwner = async (profile) => {
     try { return JSON.parse(await fs.promises.readFile(browserOwnerPath(profile), 'utf8')); }
     catch (_) { return null; }
-  };
-
-  const pidAlive = (pid) => {
-    if (!Number.isInteger(pid) || pid <= 0) return false;
-    try { process.kill(pid, 0); return true; } catch (_) { return false; }
   };
 
   const claimOwnership = async (profile) => {
@@ -1394,4 +1411,4 @@ function installBrowserWorkspace(app) {
   };
 }
 
-module.exports = { installBrowserWorkspace };
+module.exports = { installBrowserWorkspace, pidAlive };

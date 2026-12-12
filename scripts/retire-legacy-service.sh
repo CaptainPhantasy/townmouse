@@ -40,7 +40,9 @@ is_townmouse_plist() {
     if grep -Eq '"name"[[:space:]]*:[[:space:]]*"townmouse"' "$package"; then return 0; fi
     return 1
   fi
-  if printf '%s\n' "$server" | grep -Eiq '(^|/)townmouse/src/server\.js$'; then return 0; fi
+  case "$server" in
+    townmouse/src/server.js|*/townmouse/src/server.js) return 0 ;;
+  esac
   return 2
 }
 

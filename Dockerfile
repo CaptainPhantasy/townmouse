@@ -17,7 +17,8 @@ ENV PUPPETEER_SKIP_DOWNLOAD=1 \
     TOWNMOUSE_CHROMIUM_NO_SANDBOX=1 \
     HOST=0.0.0.0 \
     NODE_ENV=production \
-    PORT=11001
+    PORT=11001 \
+    TOWNMOUSE_CHROME_PROFILE=/home/node/.townmouse/browser-profile
 
 RUN apk add --no-cache \
        ca-certificates chromium python3 make g++ linux-headers

@@ -174,13 +174,13 @@ function installBrowserWorkspace(app) {
   // addition from a deletion instead of guessing.
   const restoreAgentSession = async (page) => {
     const cookies = await readAgentSession();
-    if (!cookies.length) return new Set();
+    if (!cookies.length) return new Map();
     try {
       const cdp = await page.createCDPSession();
       await cdp.send('Network.setCookies', { cookies });
       await cdp.detach();
     } catch (_) { /* an unreadable jar must not block the tab */ }
-    return new Set(cookies.map(cookieKey));
+    return new Map(cookies.map((c) => [cookieKey(c), c.value]));
   };
 
   const reconcileAgentSession = async (s) => {
@@ -190,16 +190,32 @@ function installBrowserWorkspace(app) {
       // cookies other tabs signed in to are left alone — including tabs that
       // already closed, whose logins are only in the file.
       const base = await readAgentSession();
-      const restored = s.restoredCookieKeys || new Set();
+      const restored = s.restoredCookieValues || new Map();
       const current = await exportCookies(s.page);
       const currentKeys = new Set(current.map(cookieKey));
       const byKey = new Map(base.map((c) => [cookieKey(c), c]));
-      for (const key of restored) {
+      for (const key of restored.keys()) {
         if (!currentKeys.has(key)) byKey.delete(key);
       }
-      for (const cookie of current) byKey.set(cookieKey(cookie), cookie);
+      for (const cookie of current) {
+        const key = cookieKey(cookie);
+        // A pane that never touched this cookie must not overwrite a newer
+        // value another pane already saved.
+        if (restored.has(key) && restored.get(key) === cookie.value) continue;
+        byKey.set(key, cookie);
+      }
       await writeAgentSession([...byKey.values()]);
     } catch (_) { /* best effort */ }
+  };
+
+  // A person can close the pane with Chrome's own close button, which never
+  // reaches the application's close path. Saving shortly after each navigation
+  // keeps the login on disk before that can happen.
+  const scheduleAgentSave = (s) => {
+    if (s.kind !== 'agent') return;
+    if (s.saveTimer) clearTimeout(s.saveTimer);
+    s.saveTimer = setTimeout(() => { saveAgentSession(s).catch(() => {}); }, 2000);
+    if (typeof s.saveTimer.unref === 'function') s.saveTimer.unref();
   };
 
   // Reconcile is read-modify-write. Two panes closing at once would both read
@@ -626,7 +642,7 @@ function installBrowserWorkspace(app) {
       context = await (await engine()).createBrowserContext();
       const page = await context.newPage();
       await page.setViewport({ width: 1280, height: 800 });
-      const restoredCookieKeys = kind === 'agent' ? await restoreAgentSession(page) : new Set();
+      const restoredCookieValues = kind === 'agent' ? await restoreAgentSession(page) : new Map();
       s = initSession({
         id: crypto.randomUUID(),
         token: crypto.randomBytes(32).toString('hex'),
@@ -638,13 +654,17 @@ function installBrowserWorkspace(app) {
         permission: kind === 'agent' ? 'control' : 'private',
         internal: true
       });
-      s.restoredCookieKeys = restoredCookieKeys;
+      s.restoredCookieValues = restoredCookieValues;
       wireSession(s);
       // Register before navigation. A page that opens a dialog on load would
       // otherwise block goto while the pane is invisible and impossible to
       // answer; the snapshot route can now return the dialog immediately.
       sessions.set(s.id, s);
-      page.once('close', () => sessions.delete(s.id));
+      page.once('close', () => {
+        if (s.saveTimer) clearTimeout(s.saveTimer);
+        sessions.delete(s.id);
+      });
+      page.on('framenavigated', () => scheduleAgentSave(s));
       if (url) {
         s.navigation = page.goto(address(url), { waitUntil: 'domcontentloaded', timeout: 30000 })
           .then(() => page.title())
@@ -1248,6 +1268,7 @@ function installBrowserWorkspace(app) {
     clearTimeout(s.dialogTimer);
     // Save before the context dies: closing the context is what discards the
     // isolated context's cookies, and every close path comes through here.
+    if (s.saveTimer) clearTimeout(s.saveTimer);
     if (s.kind === 'agent') await saveAgentSession(s);
     sessions.delete(id);
     await s.context.close();
@@ -1298,7 +1319,7 @@ function installBrowserWorkspace(app) {
       const page = await context.newPage();
       await page.setViewport({ width: 1280, height: 800 });
       const kind = req.body.kind === 'agent' ? 'agent' : 'human';
-      const restoredCookieKeys = kind === 'agent' ? await restoreAgentSession(page) : new Set();
+      const restoredCookieValues = kind === 'agent' ? await restoreAgentSession(page) : new Map();
       s = initSession({
         id: crypto.randomUUID(),
         token: crypto.randomBytes(32).toString('hex'),
@@ -1309,7 +1330,7 @@ function installBrowserWorkspace(app) {
         height: 800,
         permission: kind === 'agent' ? 'control' : 'private'
       });
-      s.restoredCookieKeys = restoredCookieKeys;
+      s.restoredCookieValues = restoredCookieValues;
       wireSession(s);
       sessions.set(s.id, s);
       page.once('close', () => sessions.delete(s.id));

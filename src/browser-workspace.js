@@ -159,13 +159,16 @@ function installBrowserWorkspace(app) {
     } catch (_) { /* best effort */ }
   };
 
+  // Returns the cookies, or null when the page cannot be read. An empty list
+  // means "this page has no cookies" and is authoritative; null means "no
+  // answer", which must never be mistaken for a page that deleted everything.
   const exportCookies = async (page) => {
     try {
       const cdp = await page.createCDPSession();
       const { cookies } = await cdp.send('Network.getAllCookies');
       await cdp.detach();
       return cookies || [];
-    } catch (_) { return []; }
+    } catch (_) { return null; }
   };
 
   const cookieKey = (c) => c.name + '|' + c.domain + '|' + c.path;
@@ -192,6 +195,9 @@ function installBrowserWorkspace(app) {
       const base = await readAgentSession();
       const restored = s.restoredCookieValues || new Map();
       const current = await exportCookies(s.page);
+      // A closed or crashed page is not a page that signed out. Leave the
+      // saved jar exactly as it was.
+      if (!current) return;
       const currentKeys = new Set(current.map(cookieKey));
       const byKey = new Map(base.map((c) => [cookieKey(c), c]));
       for (const key of restored.keys()) {

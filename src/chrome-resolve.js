@@ -13,6 +13,7 @@ const CANDIDATES = {
   darwin: [
     '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
     '{home}/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+    '/Applications/Google Chrome Beta.app/Contents/MacOS/Google Chrome Beta',
     '/Applications/Chromium.app/Contents/MacOS/Chromium',
     '{home}/Applications/Chromium.app/Contents/MacOS/Chromium',
     '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
@@ -57,13 +58,24 @@ function resolveChrome(options = {}) {
   const configured = env.TERMINALONE_CHROME;
   if (configured && exists(configured)) return { path: configured, source: 'TERMINALONE_CHROME' };
 
-  const downloaded = puppeteerPath();
-  if (downloaded && exists(downloaded)) return { path: downloaded, source: 'puppeteer' };
+  // An operator-named application, e.g. a separate Chrome install kept for
+  // the agent. Naming one beats any search.
+  const app = env.TOWNMOUSE_CHROME_APP;
+  if (app && exists(app)) return { path: app, source: 'TOWNMOUSE_CHROME_APP' };
 
+  // Prefer an installed browser over Puppeteer's downloaded build. The
+  // download is Chrome for Testing: no profile history, its own fingerprint,
+  // and it is the build sites flag first. A real Chrome that a person also
+  // uses is the better engine, and the profile directory keeps the two
+  // instances apart.
   for (const candidate of CANDIDATES[platform] || []) {
     const file = candidate.replace('{home}', home);
     if (exists(file)) return { path: file, source: 'system' };
   }
+
+  const downloaded = puppeteerPath();
+  if (downloaded && exists(downloaded)) return { path: downloaded, source: 'puppeteer' };
+
   return null;
 }
 
@@ -73,6 +85,7 @@ function missingBrowserMessage() {
     'Use one of:',
     '  - install Chrome or Chromium; or',
     '  - set TERMINALONE_CHROME=/path/to/chrome; or',
+    '  - set TOWNMOUSE_CHROME_APP=/path/to/Chrome.app/Contents/MacOS/Chrome; or',
     '  - run: npx puppeteer browsers install chrome'
   ].join('\n');
 }

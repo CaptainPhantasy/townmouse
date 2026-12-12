@@ -2,7 +2,16 @@
 
 All notable changes to Townmouse and the TerminalOne engine it embeds.
 
-Townmouse is version 0.2.1, the second product cut, and is licensed AGPL-3.0-only. The 1.0.x entries below are the engine's inherited release history; the version numbers and dates stay exactly where history put them.
+Townmouse is version 0.3.0, the third product cut, and is licensed AGPL-3.0-only. The 1.0.x entries below are the engine's inherited release history; the version numbers and dates stay exactly where history put them.
+
+## [0.3.0] — 2026-12-12
+
+### Dedicated browser instance
+
+- Browser panes drive a real Chrome with its own profile directory instead of a throwaway headless build. Engine resolution prefers an installed browser over Puppeteer's downloaded Chrome for Testing; `TOWNMOUSE_CHROME_APP` names a specific application and `TOWNMOUSE_CHROME_PROFILE` sets the profile location.
+- The browser is visible by default, so a person can watch the work, sign in when a site asks, and take the mouse for a step that needs one. `TOWNMOUSE_CHROME_HEADLESS=1` restores headless; CI implies it.
+- The profile is separate from the operator's own Chrome and never resolves inside it. Cookies and logins survive a restart, so an agent stops re-authenticating — and getting blocked — on every launch.
+- An instance left running by an earlier server lifetime is reattached over its DevTools port instead of launching a second browser into a locked profile.
 
 ## [0.2.1] — 2026-11-21
 

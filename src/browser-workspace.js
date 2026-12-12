@@ -1,8 +1,11 @@
 'use strict';
 const crypto = require('crypto');
+const fs = require('fs');
+const path = require('path');
 const puppeteer = require('puppeteer');
 const dom = require('./browser-dom');
 const { resolveChrome, missingBrowserMessage } = require('./chrome-resolve');
+const { profileDir, headless: useHeadless } = require('./chrome-profile');
 
 // How many past observations a session keeps. Enough for an agent to compare a
 // few steps back; bounded so a long session cannot grow without limit.
@@ -47,6 +50,57 @@ function installBrowserWorkspace(app) {
       : { engine: 'missing', path: null, source: null };
   };
 
+
+  // The browser runs against its own profile directory, so it is a separate
+  // Chrome instance from the one the operator is using. Their profile, windows
+  // and sessions are never opened, reused or closed by this workspace.
+  //
+  // Chrome is a singleton per profile directory, so a second launch into a live
+  // profile fails. Reuse our own leftover instance when one is still running,
+  // and launch only when there is none.
+  const runningDebugPort = async (profile) => {
+    try {
+      const raw = await fs.promises.readFile(path.join(profile, 'DevToolsActivePort'), 'utf8');
+      const port = Number((String(raw).match(/^[0-9]+/) || [])[0]);
+      if (!Number.isInteger(port) || port <= 0) return null;
+      const probe = await fetch(`http://127.0.0.1:${port}/json/version`, {
+        signal: AbortSignal.timeout(1500)
+      });
+      return probe.ok ? port : null;
+    } catch (_) {
+      return null;
+    }
+  };
+
+  const attachOrLaunch = async ({ unsandboxed, chrome }) => {
+    const profile = profileDir();
+    try {
+      await fs.promises.mkdir(profile, { recursive: true });
+    } catch (_) { /* the launch below reports a usable error */ }
+
+    const port = await runningDebugPort(profile);
+    if (port) {
+      try {
+        return await puppeteer.connect({ browserURL: `http://127.0.0.1:${port}` });
+      } catch (_) { /* a stale port file; fall through to a fresh launch */ }
+    }
+
+    return puppeteer.launch({
+      // A real browser on the operator's display: they can watch the work, sign
+      // in when a site asks, and take the mouse for a step that needs a human.
+      // Headless is for CI and tests, where there is no window to draw.
+      headless: useHeadless(),
+      userDataDir: profile,
+      args: [
+        ...(unsandboxed ? ['--no-sandbox', '--disable-setuid-sandbox'] : []),
+        '--disable-dev-shm-usage', '--disable-gpu', '--disable-background-timer-throttling',
+        '--disable-renderer-backgrounding', '--disable-backgrounding-occluded-windows',
+        '--no-first-run', '--no-default-browser-check'
+      ],
+      ...(chrome ? { executablePath: chrome.path } : {})
+    });
+  };
+
   const engine = () => {
     if (!browserPromise) {
       // Keep Chromium's renderer sandbox by default. Containers and CI runners
@@ -56,15 +110,7 @@ function installBrowserWorkspace(app) {
       // A packaged install may have neither Puppeteer's download (npm 12 skips
       // install scripts) nor a configured path; find an existing browser first.
       const chrome = resolveEngine();
-      browserPromise = puppeteer.launch({
-        headless: true,
-        args: [
-          ...(unsandboxed ? ['--no-sandbox', '--disable-setuid-sandbox'] : []),
-          '--disable-dev-shm-usage', '--disable-gpu', '--disable-background-timer-throttling',
-          '--disable-renderer-backgrounding', '--disable-backgrounding-occluded-windows'
-        ],
-        ...(chrome ? { executablePath: chrome.path } : {})
-      }).then((browser) => {
+      browserPromise = attachOrLaunch({ unsandboxed, chrome }).then((browser) => {
         browser.on('disconnected', () => {
           browserPromise = null;
           // Every session belonged to the dead browser. Clearing the map lets

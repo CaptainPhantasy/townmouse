@@ -27,14 +27,38 @@ test('a missing configured path falls through instead of failing', () => {
   assert.equal(resolved.source, 'system');
 });
 
-test("prefers Puppeteer's downloaded build when it exists", () => {
+test("prefers an installed Chrome over Puppeteer's downloaded build", () => {
   const resolved = resolveChrome({
     platform: 'darwin',
     env: {},
     exists: only('/cache/chrome', '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'),
     puppeteerPath: () => '/cache/chrome'
   });
+  assert.deepEqual(resolved, {
+    path: '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+    source: 'system'
+  });
+});
+
+test('the downloaded build is still the fallback when nothing is installed', () => {
+  const resolved = resolveChrome({
+    platform: 'darwin',
+    env: {},
+    exists: only('/cache/chrome'),
+    puppeteerPath: () => '/cache/chrome'
+  });
   assert.deepEqual(resolved, { path: '/cache/chrome', source: 'puppeteer' });
+});
+
+test('TOWNMOUSE_CHROME_APP names a separate application', () => {
+  const app = '/Applications/Google Chrome Beta.app/Contents/MacOS/Google Chrome Beta';
+  const resolved = resolveChrome({
+    platform: 'darwin',
+    env: { TOWNMOUSE_CHROME_APP: app },
+    exists: only(app, '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'),
+    puppeteerPath: none
+  });
+  assert.deepEqual(resolved, { path: app, source: 'TOWNMOUSE_CHROME_APP' });
 });
 
 test('falls back to a system Chrome or Chromium', () => {

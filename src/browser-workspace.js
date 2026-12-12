@@ -162,31 +162,36 @@ function installBrowserWorkspace(app) {
     } catch (_) { return []; }
   };
 
+  const cookieKey = (c) => c.name + '|' + c.domain + '|' + c.path;
+
+  // Returns the keys this tab started with, so a later save can tell an
+  // addition from a deletion instead of guessing.
   const restoreAgentSession = async (page) => {
     const cookies = await readAgentSession();
-    if (!cookies.length) return;
+    if (!cookies.length) return new Set();
     try {
       const cdp = await page.createCDPSession();
       await cdp.send('Network.setCookies', { cookies });
       await cdp.detach();
     } catch (_) { /* an unreadable jar must not block the tab */ }
+    return new Set(cookies.map(cookieKey));
   };
 
   const saveAgentSession = async (s) => {
     try {
-      // The tab's own view is authoritative. A cookie the tab deleted is absent
-      // from it, so writing the union of the live agent tabs drops that cookie
-      // instead of restoring a session the agent has already left. A new tab is
-      // seeded from the saved jar, so its view still carries those logins.
-      const byKey = new Map();
-      const add = (list) => {
-        for (const c of list) byKey.set(c.name + '|' + c.domain + '|' + c.path, c);
-      };
-      add(await exportCookies(s.page));
-      for (const other of sessions.values()) {
-        if (other.id === s.id || other.kind !== 'agent') continue;
-        add(await exportCookies(other.page));
+      // Reconcile this tab against what it started with, rather than replacing
+      // the file. A cookie this tab deleted disappears from the saved set, while
+      // cookies other tabs signed in to are left alone — including tabs that
+      // already closed, whose logins are only in the file.
+      const base = await readAgentSession();
+      const restored = s.restoredCookieKeys || new Set();
+      const current = await exportCookies(s.page);
+      const currentKeys = new Set(current.map(cookieKey));
+      const byKey = new Map(base.map((c) => [cookieKey(c), c]));
+      for (const key of restored) {
+        if (!currentKeys.has(key)) byKey.delete(key);
       }
+      for (const cookie of current) byKey.set(cookieKey(cookie), cookie);
       await writeAgentSession([...byKey.values()]);
     } catch (_) { /* best effort */ }
   };
@@ -603,7 +608,7 @@ function installBrowserWorkspace(app) {
       context = await (await engine()).createBrowserContext();
       const page = await context.newPage();
       await page.setViewport({ width: 1280, height: 800 });
-      if (kind === 'agent') await restoreAgentSession(page);
+      const restoredCookieKeys = kind === 'agent' ? await restoreAgentSession(page) : new Set();
       s = initSession({
         id: crypto.randomUUID(),
         token: crypto.randomBytes(32).toString('hex'),
@@ -615,6 +620,7 @@ function installBrowserWorkspace(app) {
         permission: kind === 'agent' ? 'control' : 'private',
         internal: true
       });
+      s.restoredCookieKeys = restoredCookieKeys;
       wireSession(s);
       // Register before navigation. A page that opens a dialog on load would
       // otherwise block goto while the pane is invisible and impossible to
@@ -1274,7 +1280,7 @@ function installBrowserWorkspace(app) {
       const page = await context.newPage();
       await page.setViewport({ width: 1280, height: 800 });
       const kind = req.body.kind === 'agent' ? 'agent' : 'human';
-      if (kind === 'agent') await restoreAgentSession(page);
+      const restoredCookieKeys = kind === 'agent' ? await restoreAgentSession(page) : new Set();
       s = initSession({
         id: crypto.randomUUID(),
         token: crypto.randomBytes(32).toString('hex'),
@@ -1285,6 +1291,7 @@ function installBrowserWorkspace(app) {
         height: 800,
         permission: kind === 'agent' ? 'control' : 'private'
       });
+      s.restoredCookieKeys = restoredCookieKeys;
       wireSession(s);
       sessions.set(s.id, s);
       page.once('close', () => sessions.delete(s.id));

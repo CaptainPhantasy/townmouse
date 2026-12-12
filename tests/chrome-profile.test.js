@@ -33,3 +33,9 @@ test('CI and the explicit flag opt into headless', () => {
 test('an explicit choice beats CI', () => {
   assert.equal(headless({ env: { CI: 'true', TOWNMOUSE_CHROME_HEADLESS: '0' } }), false);
 });
+
+test('a Linux host with no display runs windowless', () => {
+  assert.equal(headless({ platform: 'linux', env: {} }), true);
+  assert.equal(headless({ platform: 'linux', env: { DISPLAY: ':0' } }), false);
+  assert.equal(headless({ platform: 'linux', env: { WAYLAND_DISPLAY: 'wayland-0' } }), false);
+});

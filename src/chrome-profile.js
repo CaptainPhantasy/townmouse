@@ -44,10 +44,14 @@ function profileDir(options = {}) {
 // only where there is no display to draw on.
 function headless(options = {}) {
   const env = options.env || process.env;
+  const platform = options.platform || process.platform;
   const flag = env.TOWNMOUSE_CHROME_HEADLESS;
   if (flag === '1' || flag === 'true') return true;
   if (flag === '0' || flag === 'false') return false;
   if (env.CI === 'true') return true;
+  // A container or headless server has no display, and a visible browser
+  // cannot start there. Choosing the windowless mode beats failing to launch.
+  if (platform === 'linux' && !env.DISPLAY && !env.WAYLAND_DISPLAY) return true;
   return false;
 }
 

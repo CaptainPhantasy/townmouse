@@ -12,6 +12,9 @@ Townmouse is version 0.3.0, the third product cut, and is licensed AGPL-3.0-only
 - The browser is visible by default, so a person can watch the work, sign in when a site asks, and take the mouse for a step that needs one. `TOWNMOUSE_CHROME_HEADLESS=1` restores headless; CI implies it.
 - The profile is separate from the operator's own Chrome and never resolves inside it. Cookies and logins survive a restart, so an agent stops re-authenticating — and getting blocked — on every launch.
 - An instance left running by an earlier server lifetime is reattached over its DevTools port instead of launching a second browser into a locked profile.
+- Agent tabs keep their logins: the agent's cookies are saved to the profile directory when a tab closes and restored into each new agent tab. Human tabs are never saved from that file, so they stay private.
+- A second server on the same account takes a profile suffixed with its port instead of attaching to a browser another live server owns, so stopping one server cannot close the other's panes.
+- Screenshot polling no longer raises a headed window, so browser panes cannot take focus from the operator.
 
 ## [0.2.1] — 2026-11-21
 

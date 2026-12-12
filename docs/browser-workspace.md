@@ -168,6 +168,19 @@ window, and CI sets that itself. A host with no display — a container, a CI
 runner, a headless server — chooses the windowless mode too, because a visible
 browser cannot start there.
 
+Agent tabs keep their logins. An isolated context writes nothing to the profile,
+so the agent's cookies are saved to `agent-session.json` in the profile directory
+when a tab closes and restored into each new agent tab. Human tabs are never
+saved from that file and never seeded by it, so they stay private.
+
+One server owns the browser for a profile. A second server on the same account
+takes a profile suffixed with its port instead of attaching to a browser another
+live server is using, so stopping one server cannot close the other's panes.
+
+Screenshot polling does not raise a headed window. Panes are captured in the
+background, so the browser cannot take focus from the operator about once a
+second while they are signing in or reading.
+
 ## Validation
 
 `npm run test:workspace` starts the workspace and its own local preview site,

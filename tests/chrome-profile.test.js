@@ -22,7 +22,8 @@ test('linux profile honours XDG_DATA_HOME', () => {
 });
 
 test('the browser is visible by default', () => {
-  assert.equal(headless({ env: {} }), false);
+  assert.equal(headless({ platform: 'darwin', env: {} }), false);
+  assert.equal(headless({ platform: 'linux', env: { DISPLAY: ':0' } }), false);
 });
 
 test('CI and the explicit flag opt into headless', () => {

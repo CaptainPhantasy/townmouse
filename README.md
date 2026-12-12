@@ -39,7 +39,8 @@ is one.
   real Chrome by default, running against its own profile directory, so the
   Chrome you already use is never opened or reused. The pane workspace is the
   native way to use them; the single-browser workspace remains for
-  compatibility.
+  compatibility. Agent tabs keep their logins between runs; human tabs stay
+  private.
 - **Agent browser.** A separate context with control granted. Hiding the view
   keeps it running in the background; reopen Agent to observe the same context.
   In the pane workspace, the agent gets native access through the injected

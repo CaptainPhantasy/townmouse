@@ -3,6 +3,7 @@ const fs = require('fs');
 const http = require('http');
 const path = require('path');
 const { spawn } = require('child_process');
+const { ownerCookie: mintOwnerCookie, pageHeaders } = require('./helpers/owner-page.cjs');
 const puppeteer = require('puppeteer');
 
 const ROOT = path.join(__dirname, '..');
@@ -83,14 +84,8 @@ async function openShare(page) {
   const results = { retrievedAt: new Date().toISOString(), viewports: [], permissions: [] };
   try {
     await waitForHealth();
-    const ownerPage = await fetch(BASE + '/index.html', { headers: { Accept: 'text/html' } });
-    const ownerCookies = typeof ownerPage.headers.getSetCookie === 'function'
-      ? ownerPage.headers.getSetCookie()
-      : [ownerPage.headers.get('set-cookie')];
-    const ownerCookie = (ownerCookies || []).filter(Boolean).find((value) => value.startsWith('townmouse_owner='));
-    if (!ownerCookie) throw new Error('owner page did not set the owner cookie');
     const bootstrap = await (await fetch(BASE + '/api/browser/bootstrap', {
-      headers: { Cookie: ownerCookie.split(';')[0] }
+      headers: pageHeaders(await mintOwnerCookie(BASE, '/index.html'))
     })).json();
     const api = async (route = '', method = 'GET', data, token) => {
       const res = await fetch(BASE + '/api/browser' + route, {
@@ -317,8 +312,17 @@ async function openShare(page) {
         await page.waitForFunction(() => document.querySelector('.workspace-drawer').open);
         await page.click('#closeBtn');
         await page.waitForFunction(() => document.querySelector('#close-confirm')?.open);
+        // Closing the viewed shell ends that shell. The page is moved to another
+        // shell, or offered "Start a shell" when it was the last one; it is not
+        // left dead.
+        const closing = await page.$eval('#sessionInfo', (el) => el.dataset.sessionId || '');
         await page.click('#close-confirm-close');
-        await page.waitForFunction(() => !document.querySelector('#status').classList.contains('connected'));
+        await page.waitForFunction((id) => {
+          const current = document.querySelector('#sessionInfo')?.dataset.sessionId || '';
+          const empty = document.querySelector('#session-empty');
+          return Boolean(current && current !== id) || Boolean(empty && !empty.hidden);
+        }, {}, closing);
+        assert.strictEqual(await page.$eval(`.t1session-chip[data-session-id="${closing}"]`, (el) => el === null).catch(() => true), true, 'the closed shell leaves the row');
       }
       results.viewports.push({
         width,

@@ -69,6 +69,8 @@ This follows the Chrome split-view model — live tabs sharing one surface with 
 
 The pane workspace is the same product, not a second identity. It uses the graphite family (`#0a0d12` / `#11161d`) and the one Townmouse blue as `--accent` (#8ab4ff, the dark-surface step of `#175cbb`). The old mint-on-green palette is retired.
 
+Recorded 2026-11-29, after using the workspace as a person. A browser pane keeps one size whether it is active or not; on a phone it is taller than a stacked pane by exactly its two rows, so the page keeps the height it had. The keyboard stays where the person put it: a rebuild of the panes never moves it, and an open sheet owns it until the person closes it. The sheets stay non-modal, as the docked panels do. The running version is a quiet muted line under the title of Menu and of Settings, in the part that never scrolls.
+
 ## Surface protection (Or: A Menu May Never Cover a Live Face)
 
 Recorded 2026-11-18. This is a hard invariant, not a preference: **no menu, sheet, dialog, toast, or panel may paint over a live terminal or browser surface.** Chrome either docks and reflows the surface, or replaces it as a first-class mode with an explicit way back. Scope of this pass: the workspace chrome and pane surfaces listed below. The inherited command palette, shortcut help, search, recent-commands popover, and session-lock overlays are not yet ported and remain known exceptions.
@@ -84,22 +86,37 @@ Recorded 2026-11-18. This is a hard invariant, not a preference: **no menu, shee
 
 ## Navigation and browser model (Or: Who Can See What, and Who Can Touch It)
 
-- The session pill is a button. It opens a Sessions sheet listing every named session, marking the current one, switching between them, and offering New session. The footer keeps the shell command, working directory, and uptime.
+- The top row holds one chip per live shell, in the order the shells were opened. A chip is a button named for its shell (a default such as `Shell 2`, or a name the person gives it; the session code stays as secondary detail in the footer), shows whether that shell is current, and carries a close control. Activating a chip switches to that shell and never starts another. The row scrolls sideways when it is full and never wraps; it gives way before the title, which names the current shell.
+- The session pill is a button. It names the current shell and opens a Sessions sheet that lists every shell with Rename and Close, marks the current one, states how many of the ten sessions are in use, and offers New session. The footer keeps the shell command, working directory, and uptime.
 - Human and agent browser tabs share one tab strip. Each tab advertises Human or Agent; the persistent state row shows the active kind and permission.
 - Human tabs start Private. View only and Allow control rotate the connection token. Private revokes subsequent token requests. Close tab destroys the context.
 - The agent browser has control granted and keeps running when its view is hidden.
+- On the pane workspace the same three levels exist, in the same words, per pane. The server decides whose pane it is from the key that asks (the page's key or an agent's workspace token), never from a field in a request, and enforces the level on every route. A pane the person opens starts Private; an agent's own pane, and the Orchestrator pane, are the agents'. Each of the person's panes carries **Agent access** in its header, beside its kind, as one control that both states and changes the level: Private in the quiet tone, View only and Allow control in the agent tone that already marks an agent's pane. It is a native select, named for assistive technology, 44pt on a touch screen, and in a half-width pane its caption gives way to the pane's title. The bottom bar is unchanged. Lowering a level ends what agents hold on the pane at once (their output stream closes, pending waits and queued actions stop), the way the terminal surface rotates its token; the grant lives in memory and does not survive a restart. An agent's ask docks between a pane's header and its body, in the pane it is about, and the pane's content gives up the row: nothing is drawn over a live surface. Its content arrives in place (opacity and 4px of travel, 200ms, `cubic-bezier(.2,.8,.2,1)`; reduced motion: immediate); the control takes its new tone over 180ms with the same easing. The ask clears itself after five minutes, and "Not now" holds further asks on that pane for five minutes. No password field's value leaves a page in any result.
 
 State is not a badge in a corner. It is the answer to the only question that matters: what can this thing see and do?
 
-## Motions (Or: Five Motions, Then We Stop)
+## Shell sessions (Or: nothing runs in the ether)
 
-Five motions, all with a job. The house style is arrive, do not perform.
+Recorded 2026-11-29. The row is the server's list and nothing else: the page keeps no names or ids of its own, so a chip can exist only for a shell that is running. One list feeds the row, the Sessions sheet, `GET /health` and the agent's `GET /api/sessions`.
+
+- **A shell lives until it is closed.** Switching away, closing the browser or letting the computer sleep does not end it. Until this date a shell with no viewer was killed after five minutes while its chip stayed, and clicking that chip started a new shell in its place. At most ten run at once; the cap is stated in the Sessions sheet, where it would be hit.
+- **The page never starts a shell on the quiet.** A shell is started by the + button, by New session, by Start a shell, or by an opening window that finds none. When the shell a window was viewing ends, the window moves to the next one in the row (to the right, else to the left) and says which shell it left and why; with none left it shows the no-shell state with one action. A session that cannot be resumed is announced, never swapped for a fresh one in silence.
+- **The title and the current chip are the same session.** Both are drawn from the server's description of the shell this window is viewing.
+- **An app restart ends every shell**, because each is a process of the app. Nothing is recreated: the window opens one new shell and says the earlier ones ended. Their processes, their state and their running jobs are gone, and a fresh prompt shown under an old name would be a lie.
+- **Order is the order of opening.** The same order appears in the row, in the Sessions sheet and in the agent's list. Chips are not draggable: a grabbing pointer was the only thing that announced it, the order was never kept past a redraw, and neither keyboard nor touch could reach it. Sessions are told apart by name.
+- **A shell belongs to whoever started it**, as a pane does. An agent reaches the shells agents started (`panes session`): it may list, start, rename, show and close those, and its list counts the person's without naming them. On a shell the person started, rename, show and close are the person's alone. `session activate` on one of its own shells moves every open window to it, and exists for when the person asked to see it. Its creates and renames leave the person's view alone.
+- **A shell rejoined shows what it last showed.** Each shell keeps its most recent output, and every rejoin shows it once, in order, whatever route brought the person back: a switch, a reload, a window opened anew. A replay is not answered: nothing is typed into the shell on account of old output, and an instruction in output already shown (to set the clipboard, to raise a notice) is not carried out again.
+
+## Motions (Or: Six Motions, Then We Stop)
+
+Six motions, all with a job. The house style is arrive, do not perform.
 
 1. **Drawer reveal** — Tools opens and closes; 260ms; `cubic-bezier(.2,.8,.2,1)`; reduced-motion: immediate, no transform.
 2. **Surface switch** — terminal or browser surface enters; 220ms; `cubic-bezier(.2,.8,.2,1)`; reduced-motion: immediate.
 3. **Control press** — pointer down/up on controls; 180ms; `cubic-bezier(.2,.8,.2,1)`; reduced-motion: no transform/transition.
-4. **Active tab feedback** — selected tab background and border; 200ms; `cubic-bezier(.2,.8,.2,1)`; reduced-motion: immediate.
+4. **Active tab feedback** — selected tab background and border; 200ms; `cubic-bezier(.2,.8,.2,1)`; reduced-motion: immediate. The current shell's chip uses this motion.
 5. **Tool state** — active tool row fill, white text, and checkmark; 180ms; `cubic-bezier(.2,.8,.2,1)`; reduced-motion: immediate.
+6. **Ask arrival** — an agent's access ask docks under a pane's header: the row is there at once and its content arrives in place, opacity 0 to 1 and 4px up to rest; 200ms; `cubic-bezier(.2,.8,.2,1)`; reduced-motion: immediate.
 
 Reduced motion also disables the xterm cursor blink and the two-finger inertia scroller. No parallax or continuous motion is used.
 
@@ -110,7 +127,7 @@ Reduced motion also disables the xterm cursor blink and the two-finger inertia s
 - The phone permission select keeps an accessible name; the visual label is present when Share is open.
 - Primary controls and tab close are at least 44pt. The split separator is a visible line with a grip, pointer and touch drag, and keyboard support: Left and Right arrows on the desktop vertical separator, Up and Down on the tablet horizontal separator, with Home and End jumping to the bounds. Safe-area insets are respected at the top, bottom, and around the phone sheet.
 - The phone's collapsed state is not a trap: keydown wakes the chrome, the bottom navigation remains reachable, and the first touch on the content only restores the chrome instead of activating the page or terminal underneath.
-- The destructive Close terminal action uses an in-design confirmation with Cancel and Close terminal. The settings dialog uses the workspace type system and 44px fields.
+- Closing a shell is destructive, from a chip, from the Sessions sheet or from Tools, and always uses the same in-design confirmation with Cancel and Close terminal. It names the shell and says what the window will show next. The settings dialog uses the workspace type system and 44px fields.
 - Text and controls meet contrast on the porcelain chrome; the terminal keeps its own theme.
 
 This is load-bearing. None of it is a nice-to-have, and none of it is negotiable.

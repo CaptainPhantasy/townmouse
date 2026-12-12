@@ -28,7 +28,9 @@ export function init(T1) {
     let data;
     try { data = JSON.parse(raw); } catch (_) { return; }
     if (!data || !data.type) return;
-    if (data.type === 'session-active' || data.type === 'session-created' || data.type === 'session-deleted') {
+    if (data.type === 'session-created' || data.type === 'session-deleted') {
+      // A window switching shells is not news in the other windows: each one
+      // keeps the shell it is on, and the row already shows every shell.
       const detail = data.payload || {};
       if (detail.sessionId) T1.toast(`Synced: ${data.type.replace('session-', '')} ${detail.sessionId.slice(0, 8)}`);
     }

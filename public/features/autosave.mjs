@@ -63,8 +63,12 @@ export function init(T1) {
     restored = true;
     // Wait a moment to see if the server sends a resumed session.
     setTimeout(() => {
+      // A resumed shell already has its scrollback back from the server. The
+      // saved copy would only paste the last screen on top of it again. Ask
+      // the page, not the footer: the footer has usually been rewritten by now.
+      const resumed = window.__terminalOne?.sessionView?.()?.resumed === true;
       const footer = document.getElementById('footerMeta')?.textContent || '';
-      if (!footer.includes('Resumed')) restore();
+      if (!resumed && !footer.includes('Resumed')) restore();
     }, 400);
   };
   T1.onTermReady(() => checkRestore());

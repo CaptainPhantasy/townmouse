@@ -1,9 +1,11 @@
 /**
- * Window title reflects shell cwd.
+ * Window title reflects shell cwd and the running version.
  *
  * The server sends cwd via the ready/footer metadata. We update document.title
- * to "TerminalOne — ~/path" whenever it changes.
+ * to "Townmouse <version> — ~/path" whenever either changes.
  */
+import { currentVersion } from './app-version.mjs';
+
 export function init(T1) {
   function basename(path) {
     if (!path) return '';
@@ -26,7 +28,11 @@ export function init(T1) {
   function update() {
     const footer = document.getElementById('footerMeta')?.textContent || '';
     const cwd = parseCwd(footer);
-    if (cwd) document.title = `Townmouse — ${basename(cwd)}`;
+    // The version rides in the title, so the window itself says what is running.
+    const version = currentVersion();
+    const name = version ? `Townmouse ${version}` : 'Townmouse';
+    if (cwd) document.title = `${name} — ${basename(cwd)}`;
+    else if (version) document.title = name;
   }
 
   const footerEl = document.getElementById('footerMeta');
@@ -34,6 +40,7 @@ export function init(T1) {
     const mo = new MutationObserver(update);
     mo.observe(footerEl, { childList: true });
   }
+  document.addEventListener('townmouse:version', update);
   update();
 
   window.__terminalOneWindowTitle = { update, parseCwd, basename };

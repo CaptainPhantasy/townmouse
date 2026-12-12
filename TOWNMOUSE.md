@@ -72,7 +72,7 @@ Version 0.1.0. Two working surfaces: the single terminal/browser workspace and t
 
 Three deliberate layouts: desktop sidebar, tablet rail, phone bottom navigation. Phone shows one task surface at a time; the key bar collapses to one row and expands with the chevron. Tablet and phone put browser tabs and sharing controls in the browser surface; on phone the tab strip, address bar, and Share sit together at the bottom. Those rows are tightly padded, and after seven seconds without a touch the content takes the whole frame while the bottom navigation stays; the next touch wakes the chrome.
 
-The session pill opens a Sessions sheet with switching and New session. Tools is a grouped surface. Close terminal uses an in-design confirmation. None of that is decorative. It is the product.
+The top row lists one chip per shell; the session pill opens a Sessions sheet with switching, renaming, closing and New session. Tools is a grouped surface. Closing a shell uses an in-design confirmation. None of that is decorative. It is the product.
 
 ## Naming and Ancestry (Or: The Triptych, and Why There Are Three)
 

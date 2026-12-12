@@ -18,6 +18,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { spawn, execFileSync } = require('child_process');
+const { ownerCookie: mintOwnerCookie, pageHeaders } = require('./helpers/owner-page.cjs');
 const { resolveChrome } = require('../src/chrome-resolve');
 
 const ROOT = path.resolve(__dirname, '..');
@@ -146,13 +147,9 @@ async function waitForHealth(timeoutMs = 30000) {
     let token = '';
     let paneId = '';
     await run('terminal: a PTY starts and runs a tracked command', async () => {
-      const page = await fetch(`${BASE}/panes.html`, { headers: { Accept: 'text/html' } });
-      const cookies = typeof page.headers.getSetCookie === 'function'
-        ? page.headers.getSetCookie()
-        : [page.headers.get('set-cookie')];
-      const cookie = (cookies || []).filter(Boolean).find((value) => value.startsWith('townmouse_owner='));
-      ensure(cookie, 'owner cookie is issued');
-      const boot = await fetch(`${BASE}/api/panes/bootstrap`, { headers: { Cookie: cookie.split(';')[0] } });
+      // Opened as a browser opens it: the cookie is handed only to a navigation.
+      const cookie = await mintOwnerCookie(BASE);
+      const boot = await fetch(`${BASE}/api/panes/bootstrap`, { headers: pageHeaders(cookie) });
       ensure(boot.status === 200, 'bootstrap succeeds', boot.status);
       const body = await boot.json();
       token = body.token;

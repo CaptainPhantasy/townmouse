@@ -388,7 +388,9 @@
   .settings-section { grid-column: 1 / -1; }
   .settings-keybar-row .t1keybar-cfg { grid-template-columns: repeat(5, 1fr); }
  }
- .t1session-tabs { flex-wrap: wrap; overflow: visible !important; margin-left: 0 !important; }
+ /* The session row keeps to one line and scrolls sideways when it is full. Its
+    styles live with the module that renders it (features/session-manager.mjs)
+    and in the workspace stylesheet. */
  body[data-style="floyd"] button { font-size: 12px; }
  body[data-style="floyd"] .terminal-status, body[data-style="floyd"] .terminal-footer { font-size: 11px; }
  .keybar .kb-key:active, .keybar .kb-key.toggle.active, .t1button.active,
@@ -414,7 +416,7 @@
  <div class="app-shell">
   <div class="banner" id="banner"></div>
   <header class="terminal-header">
-   <div class="terminal-title">Townmouse</div>
+   <div class="terminal-title"><span>Townmouse<span class="terminal-title-session" id="titleSession"></span></span></div>
    <div class="terminal-actions">
     <button id="settingsBtn" type="button" title="Settings">Settings</button>
     <button id="reconnectBtn" type="button">Reconnect</button>
@@ -430,6 +432,14 @@
   <div class="t1toolbar" id="t1toolbar" role="toolbar" aria-label="Features"></div>
   <main class="terminal-container">
    <div id="terminal"></div>
+   <!-- Shown instead of the terminal when no shell is open: what happened, and
+        the one way forward. A shell is never started on the person's behalf. -->
+   <div class="session-empty" id="session-empty" hidden>
+    <h2 id="session-empty-title">No shell is open</h2>
+    <p id="session-empty-detail"></p>
+    <pre class="session-empty-output" id="session-empty-output" hidden></pre>
+    <button id="session-empty-start" type="button">Start a shell</button>
+   </div>
   </main>
 
   <!-- iPhone key bar: compact single row of essentials. -->
@@ -447,7 +457,10 @@
  <div id="settingsModal" role="dialog" aria-label="Settings">
   <div class="settings-panel">
    <div class="settings-dock-bar">
-    <h2>Settings</h2>
+    <div class="settings-heading">
+     <h2>Settings</h2>
+     <p class="settings-version" data-app-version-label>Townmouse</p>
+    </div>
     <button id="settingsCloseTop" type="button">Done</button>
    </div>
    <div class="settings-row">
@@ -540,7 +553,19 @@
   const DEFAULT_STYLE = 'default';
   const LS_THEME = 'terminalone.theme';
   const LS_STYLE = 'terminalone.style';
+  // The shell this browser was last viewing. Each tab also keeps its own.
   const LS_SESSION = 'terminalone.sessionId';
+  const LS_EPOCH = 'terminalone.epoch';
+  const SS_VIEWING = 'terminalone.viewing';
+  const SS_EPOCH = 'terminalone.epoch';
+  const SS_SHELLLESS = 'terminalone.shellless';
+  const SS_ACTIVATION = 'terminalone.activation';
+  const SS_NOTICE = 'terminalone.notice';
+  // An agent's "show this session" request is followed only while this fresh.
+  const ACTIVATION_TTL_MS = 60 * 1000;
+  // A notice about a restart survives the reload the page does to refresh its
+  // owner session, but not for long.
+  const NOTICE_TTL_MS = 2 * 60 * 1000;
 
   // ── State ───────────────────────────────────────────────────────────────
   let ws = null;
@@ -554,6 +579,25 @@
   let sessionReady = false;
   let userInitiatedClose = false;
   let currentSessionId = null;
+  // Shell sessions (see "Shell sessions" below). The server's list is the only
+  // record of which shells exist; this window remembers the one it views.
+  let currentSession = null;       // how the server last described that shell
+  let sessionList = [];
+  let sessionMax = 0;
+  let sessionKnown = false;        // the server has described its current run
+  let knownEpoch = ssGet(SS_EPOCH) || lsGet(LS_EPOCH, null);
+  // connecting: asking for a shell. live: viewing one. ended: no shell, by
+  // nobody's accident, with one clear action.
+  let viewerState = 'connecting';
+  let viewerResumed = false;       // the viewed shell came back from the server
+  let attachRequest = null;        // what the opening socket should ask for
+  let lastAttach = null;           // the last such request, kept for its answer
+  let pendingNotice = null;        // said once the next shell is up
+  let noticeShown = false;         // once per document load
+  let closingOwn = null;           // the session this window is closing itself
+  let suppressAutoFocus = false;   // one-shot: the next terminal must not take focus
+  let commandSeq = 0;
+  const pendingCommands = new Map();
   let currentTheme = DEFAULT_THEME;
   let currentStyle = DEFAULT_STYLE;
   let rain = null; // lazily created digital-rain controller
@@ -681,6 +725,17 @@
   function lsDel(key) {
    try { localStorage.removeItem(key); } catch (_) {}
   }
+  // Per-tab storage: a second tab keeps its own shell rather than inheriting
+  // the first tab's.
+  function ssGet(key) {
+    try { return sessionStorage.getItem(key); } catch (_) { return null; }
+  }
+  function ssSet(key, value) {
+    try { sessionStorage.setItem(key, value); } catch (_) {}
+  }
+  function ssDel(key) {
+    try { sessionStorage.removeItem(key); } catch (_) {}
+  }
 
   // ── Device detection (iPhone vs iPad vs desktop) ──────────────────────────
   // iPadOS 13+ requests desktop sites and reports platform 'MacIntel' with a
@@ -747,9 +802,30 @@
   }
 
   // ── UI feedback helpers ────────────────────────────────────────────────────
-  function showBanner(msg, type = 'error') {
+  function showBanner(msg, type = 'error', options = {}) {
    const banner = $('#banner');
-   banner.textContent = msg;
+   banner.textContent = '';
+   const text = document.createElement('span');
+   text.className = 'banner-text';
+   text.textContent = msg;
+   banner.append(text);
+   if (options.action) {
+    const action = document.createElement('button');
+    action.type = 'button';
+    action.className = 'banner-action';
+    action.textContent = options.action.label;
+    action.addEventListener('click', options.action.run);
+    banner.append(action);
+   }
+   if (options.dismissible) {
+    const dismiss = document.createElement('button');
+    dismiss.type = 'button';
+    dismiss.className = 'banner-dismiss';
+    dismiss.textContent = 'Dismiss';
+    // A notice the person has read must not come back on the next load.
+    dismiss.addEventListener('click', () => { ssDel(SS_NOTICE); hideBanner(); });
+    banner.append(dismiss);
+   }
    banner.className = `banner ${type}`;
    // hideBanner writes an inline display:none that would otherwise outrank
    // every .banner.error/.warn rule and keep later banners invisible.
@@ -1094,6 +1170,7 @@
   function initTerminal() {
    cleanupTerminalResources();
    sessionReady = false;
+   showSessionEmpty(false);
    resumeReplay = null;
    replayEnded = false;
    replayPending = 0;
@@ -1134,10 +1211,25 @@
    } catch (_) { /* older xterm without OSC handlers */ }
    // If resume already selected the old replay dimensions, do not fit to the
    // new viewport here; replay-end owns that transition.
-   requestAnimationFrame(() => { if (!resumeReplay) fitAddon.fit(); });
-   // Web-font metrics can land after the first paint; refit once they settle.
-   if (document.fonts && document.fonts.ready) {
-    document.fonts.ready.then(() => scheduleFit()).catch(() => {});
+   // The frame can land after this terminal was disposed (a quick switch, or
+   // the last shell being closed), so check it is still here.
+   requestAnimationFrame(() => { if (!resumeReplay && fitAddon) fitAddon.fit(); });
+   // The grid is measured with whatever font is in place when the terminal is
+   // opened, and measured again only when its font setting is set to a new
+   // value. A web font that arrives after that leaves the grid with the
+   // stand-in font's line spacing for good, and a later fit keeps it, because
+   // a fit reuses the last measurement. So each time a font finishes loading,
+   // set the font again with one more stand-in at the end of the stack (a new
+   // value, never reached), which makes the terminal measure, and then fit.
+   const refitForFont = () => {
+    if (!term) return;
+    term.options.fontFamily = `${STYLES[currentStyle]}, monospace`;
+    scheduleFit();
+   };
+   if (document.fonts) {
+    document.fonts.addEventListener('loadingdone', refitForFont);
+    addTerminalResource(() => document.fonts.removeEventListener('loadingdone', refitForFont));
+    document.fonts.ready.then(refitForFont).catch(() => {});
    }
 
 
@@ -1158,14 +1250,20 @@
   sendInputFn = (data) => guard.send(data);
   bindAttachmentDrop();
 
-  addTerminalResource(bindInputGuard(term, guard));
+  // While a resumed shell's earlier output is being replayed, the terminal's
+  // answers to questions in that output must not be typed into the shell.
+  addTerminalResource(bindInputGuard(term, guard, { ignoreGenerated: () => resumeReplay !== null }));
 
    // Take focus on load where there is no touchscreen, so the very first
    // keypress reaches the terminal. A tablet would get its on-screen keyboard
    // opened uninvited, so those devices rely on the key-capture fallback above.
    // (Headless Chrome reports a coarse pointer, so maxTouchPoints is the
    // reliable signal here.)
-   if (!navigator.maxTouchPoints) {
+   // A session an agent asked to show does not pull the keyboard out of
+   // whatever the person was doing.
+   const holdFocus = suppressAutoFocus;
+   suppressAutoFocus = false;
+   if (!navigator.maxTouchPoints && !holdFocus) {
      requestAnimationFrame(() => { try { term.focus(); } catch (_) {} });
    }
 
@@ -1205,7 +1303,16 @@
     case 'ready': {
      sessionReady = true;
      currentSessionId = msg.sessionId;
-     lsSet(LS_SESSION, msg.sessionId);
+     // A different epoch means the app itself was restarted since this window
+     // last heard from it. That is worth saying; one closed shell is not.
+     const restarted = Boolean(knownEpoch && msg.epoch && knownEpoch !== msg.epoch);
+     if (msg.epoch) rememberEpoch(msg.epoch);
+     if (restarted) { sessionList = []; sessionKnown = false; }
+     currentSession = { id: msg.sessionId, name: msg.name || 'Shell', cwd: msg.cwd || '', command: msg.command || '' };
+     viewerState = 'live';
+     viewerResumed = Boolean(msg.resumed);
+     closingOwn = null;
+     rememberSession(msg.sessionId);
      if (msg.resumed) {
       // Replay the buffered output at the dimensions it was produced with,
       // then fit to this viewport after replay-end. Otherwise old wraps and
@@ -1245,8 +1352,29 @@
      }
      setSessionInfo(`session ${msg.sessionId.slice(0, 8)}`, msg.sessionId);
      window.dispatchEvent(new CustomEvent('t1:session-ready', {
-      detail: { command: msg.command, cwd: msg.cwd, resumed: !!msg.resumed }
+      detail: {
+        command: msg.command, cwd: msg.cwd, resumed: !!msg.resumed,
+        sessionId: msg.sessionId, name: currentSession.name, restarted
+      }
      }));
+     renderSessionChrome();
+     showPendingNotice();
+     break;
+    }
+    case 'sessions': {
+     // The server's account of which shells exist, pushed whenever it changes.
+     applySessionState(msg);
+     break;
+    }
+    case 'session-ended': {
+     onSessionEnded(msg.sessionId, msg.reason || 'closed', msg);
+     break;
+    }
+    case 'result': {
+     const pending = pendingCommands.get(msg.requestId);
+     if (!pending) break;
+     pendingCommands.delete(msg.requestId);
+     pending.resolve(msg);
      break;
     }
     case 'output': {
@@ -1286,19 +1414,14 @@
      break;
     }
     case 'resume-failed': {
-     // Target session gone/expired — fall back to a fresh shell on this open ws.
+     // The shell this window remembered is not on the server. What happens
+     // next is decided from the server's real list and said out loud.
      resumeReplay = null;
      replayEnded = false;
      replayPending = 0;
      postReplayOutput = [];
      scheduleFit();
-     infoResumeFail(msg);
-     lsDel(LS_SESSION);
-     currentSessionId = null;
-     if (ws && ws.readyState === WebSocket.OPEN) {
-      const dims = fitAddon?.proposeDimensions() || { cols: 120, rows: 40 };
-      ws.send(JSON.stringify({ type: 'shell', cols: dims.cols, rows: dims.rows }));
-     }
+     onResumeFailed(msg);
      break;
     }
     case 'voice-ready': {
@@ -1323,8 +1446,399 @@
    }
   }
 
-  function infoResumeFail(msg) {
-   term?.write(`\r\n\x1b[33m[resume unavailable — starting fresh shell]\x1b[0m\r\n`);
+  // ── Shell sessions ─────────────────────────────────────────────────────────
+  // The server keeps the list of shells. This window remembers the one it is
+  // viewing and asks the server for it; the row, the title and the Sessions
+  // list are drawn from what the server sends back. When the shell this window
+  // is viewing is gone, the window says so and lands on a shell that exists,
+  // or on one clear action. Nothing here starts a shell on the quiet.
+
+  function rememberEpoch(epoch) {
+    knownEpoch = epoch;
+    ssSet(SS_EPOCH, epoch);
+    lsSet(LS_EPOCH, epoch);
+  }
+
+  // The shell to ask for: this tab's own, else the browser's last, else none.
+  function rememberedSession() {
+    return ssGet(SS_VIEWING) || lsGet(LS_SESSION, null);
+  }
+
+  function rememberSession(id) {
+    if (id) {
+      ssSet(SS_VIEWING, id);
+      lsSet(LS_SESSION, id);
+      ssDel(SS_SHELLLESS);
+    } else {
+      ssDel(SS_VIEWING);
+      lsDel(LS_SESSION);
+    }
+  }
+
+  // What a newly opened socket should ask the server for.
+  function planInitialAttach() {
+    const id = rememberedSession();
+    if (id) return { resume: id };
+    // A window with no shell on purpose stays that way across a reload or a
+    // reconnect. It never grows a shell by itself.
+    if (viewerState === 'ended' || ssGet(SS_SHELLLESS) === '1') return { control: true };
+    return { create: true };
+  }
+
+  function sendOnSocket(payload) {
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify(payload));
+      return true;
+    }
+    return false;
+  }
+
+  // A command the server answers by requestId, so its outcome can be shown
+  // where it was asked instead of in the terminal.
+  function sessionCommand(payload) {
+    return new Promise((resolve, reject) => {
+      if (!(ws && ws.readyState === WebSocket.OPEN)) {
+        reject(new Error('Townmouse is not connected.'));
+        return;
+      }
+      const requestId = `c${++commandSeq}`;
+      pendingCommands.set(requestId, { resolve, reject });
+      ws.send(JSON.stringify({ ...payload, requestId }));
+    });
+  }
+
+  function rejectPendingCommands(error) {
+    for (const pending of pendingCommands.values()) pending.reject(error);
+    pendingCommands.clear();
+  }
+
+  // Stop using the current socket on purpose. The close that follows is this
+  // window's own doing, so nothing may reconnect or start a shell from it.
+  function abandonSocket() {
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+    if (ws) {
+      try { ws.onclose = null; ws.close(); } catch (_) {}
+    }
+    ws = null;
+    rejectPendingCommands(new Error('The connection was closed.'));
+  }
+
+  function disposeTerminal() {
+    try { term?.dispose(); } catch (_) {}
+    cleanupTerminalResources();
+    term = null;
+    fitAddon = null;
+    sendInputFn = null;
+    sessionReady = false;
+  }
+
+  function focusTerminal() {
+    try { term?.focus(); } catch (_) { /* no terminal */ }
+  }
+
+  // The title names the shell this window is viewing, or nothing.
+  function renderSessionChrome() {
+    const label = document.getElementById('titleSession');
+    if (label) label.textContent = viewerState === 'live' && currentSession ? ` / ${currentSession.name}` : '';
+  }
+
+  function announceSessions() {
+    window.dispatchEvent(new CustomEvent('t1:sessions-change', {
+      detail: { sessions: sessionList.map((session) => ({ ...session })), max: sessionMax, state: viewerState }
+    }));
+  }
+
+  // Replaces the terminal while no shell is open. Pass nothing to bring the
+  // terminal back.
+  function showSessionEmpty(options) {
+    const empty = document.getElementById('session-empty');
+    const host = document.getElementById('terminal');
+    if (!empty || !host) return;
+    if (!options) {
+      empty.hidden = true;
+      host.hidden = false;
+      return;
+    }
+    document.getElementById('session-empty-title').textContent = options.heading || 'No shell is open';
+    document.getElementById('session-empty-detail').textContent = options.detail || '';
+    const output = document.getElementById('session-empty-output');
+    output.textContent = options.output || '';
+    output.hidden = !options.output;
+    host.hidden = true;
+    empty.hidden = false;
+  }
+
+  function showPendingNotice() {
+    let text = pendingNotice;
+    pendingNotice = null;
+    let carried = false;
+    if (!text && !noticeShown) {
+      // A notice outlives the reload the page does to refresh its owner
+      // session, once, until the person dismisses it or it gets old.
+      try {
+        const saved = JSON.parse(ssGet(SS_NOTICE) || 'null');
+        if (saved && Date.now() - saved.at < NOTICE_TTL_MS) {
+          text = saved.text;
+          carried = true;
+        }
+      } catch (_) { /* no notice */ }
+    }
+    if (!text) return;
+    if (carried) noticeShown = true;
+    ssSet(SS_NOTICE, JSON.stringify({ text, at: Date.now() }));
+    showBanner(text, 'info', { dismissible: true });
+  }
+
+  // The server's account of which shells exist, in row order.
+  function applySessionState(state) {
+    if (!state || !Array.isArray(state.sessions)) return;
+    if (state.epoch && state.epoch !== knownEpoch) {
+      // A different run of the app: nothing it listed carried over.
+      rememberEpoch(state.epoch);
+      sessionList = [];
+      sessionKnown = false;
+    }
+    const before = sessionList;
+    const known = new Set(before.map((session) => session.id));
+    sessionList = state.sessions;
+    sessionMax = Number(state.max) || 0;
+    const first = !sessionKnown;
+    sessionKnown = true;
+    if (viewerState === 'live' && currentSessionId) {
+      const mine = sessionList.find((session) => session.id === currentSessionId);
+      if (mine) {
+        currentSession = mine;
+      } else {
+        // The server dropped the shell this window is viewing and its notice
+        // did not arrive. It counts exactly like the notice.
+        onSessionEnded(currentSessionId, 'closed', state);
+        return;
+      }
+    }
+    if (!first) {
+      // An agent starting a shell while the person watches should not go unnoticed.
+      for (const session of sessionList) {
+        if (!known.has(session.id) && session.id !== currentSessionId && session.createdBy === 'agent') {
+          T1.toast(`Agent started “${session.name}”`);
+        }
+      }
+    }
+    followActivation(state.activation);
+    renderSessionChrome();
+    announceSessions();
+  }
+
+  function seenActivation() {
+    const [epoch, seq] = String(ssGet(SS_ACTIVATION) || ':0').split(':');
+    return epoch === knownEpoch ? Number(seq) || 0 : 0;
+  }
+
+  // `activate` is the one agent action that moves the person's view. It is
+  // followed once, while it is fresh; the person asked the agent for it.
+  function followActivation(activation) {
+    if (!activation || !Number.isFinite(activation.seq)) return;
+    if (activation.seq <= seenActivation()) return;
+    ssSet(SS_ACTIVATION, `${knownEpoch}:${activation.seq}`);
+    if (Date.now() - activation.at > ACTIVATION_TTL_MS) return;
+    if (viewerState === 'live' && activation.id === currentSessionId) return;
+    const target = sessionList.find((session) => session.id === activation.id);
+    if (!target) return;
+    T1.toast(`Showing “${target.name}”, as the agent asked.`);
+    const held = document.activeElement instanceof Element &&
+      Boolean(document.activeElement.closest('dialog, input, textarea, select, [contenteditable="true"], .workspace-drawer'));
+    attachSession(target.id, held);
+  }
+
+  function attachSession(id, holdFocus = false) {
+    suppressAutoFocus = holdFocus;
+    abandonSocket();
+    attachRequest = { resume: id };
+    connect();
+  }
+
+  function switchSession(id) {
+    if (!id) return false;
+    if (viewerState === 'live' && id === currentSessionId) {
+      focusTerminal();
+      return true;
+    }
+    // Only a shell the server lists can be switched to. Anything else is
+    // refused; it is never turned into a new shell.
+    if (!sessionList.some((session) => session.id === id)) {
+      T1.toast('That session is no longer available.', 'warn');
+      return false;
+    }
+    attachSession(id);
+    return true;
+  }
+
+  function newSession() {
+    abandonSocket();
+    attachRequest = { create: true };
+    connect();
+  }
+
+  // End a session the server lists. The shell stops on the server; a window
+  // that was viewing it is moved on by the notice the server sends.
+  async function closeSession(id) {
+    const wasCurrent = viewerState === 'live' && id === currentSessionId;
+    if (wasCurrent) closingOwn = id;
+    try {
+      const result = await sessionCommand({ type: 'close', sessionId: id });
+      if (!result.ok && wasCurrent) closingOwn = null;
+      return Boolean(result.ok);
+    } catch (error) {
+      if (wasCurrent) closingOwn = null;
+      T1.toast(error.message || 'The session could not be closed.', 'error');
+      return false;
+    }
+  }
+
+  async function renameSession(id, name) {
+    try {
+      const result = await sessionCommand({ type: 'rename', sessionId: id, name });
+      if (result.ok) return { ok: true, name: result.name };
+      return { ok: false, error: result.error || 'That name was not saved.' };
+    } catch (error) {
+      return { ok: false, error: error.message || 'That name was not saved.' };
+    }
+  }
+
+  // The shell to the right of the one that ended, else the one to the left,
+  // else the one looked at most recently. Browser tabs move this way too.
+  function neighbour(id, order, live) {
+    const index = order.findIndex((session) => session.id === id);
+    for (let step = 1; index >= 0 && step <= order.length; step += 1) {
+      for (const candidate of [order[index + step], order[index - step]]) {
+        if (!candidate) continue;
+        const next = live.find((session) => session.id === candidate.id);
+        if (next) return next;
+      }
+    }
+    return live.slice().sort((a, b) => (b.lastViewedAt || 0) - (a.lastViewedAt || 0))[0];
+  }
+
+  // The shell this window was viewing is gone: closed here, closed by an
+  // agent or another window, or unable to keep running. The window lands on
+  // a shell that exists, or on one clear action, and says which unless the
+  // person closed it themselves.
+  function onSessionEnded(id, reason = 'closed', state) {
+    if (viewerState !== 'live' || id !== currentSessionId) return;
+    const bySelf = closingOwn === id;
+    closingOwn = null;
+    const name = currentSession?.name || 'The shell';
+    const order = sessionList;
+    const live = (state && Array.isArray(state.sessions) ? state.sessions : sessionList)
+      .filter((session) => session.id !== id);
+    abandonSocket();
+    sessionList = live;
+    sessionKnown = true;
+    currentSessionId = null;
+    currentSession = null;
+    if (live.length) {
+      const target = neighbour(id, order, live);
+      if (!bySelf) {
+        pendingNotice = reason === 'error'
+          ? `“${name}” stopped unexpectedly. This window is now in “${target.name}”.`
+          : `“${name}” was closed. This window is now in “${target.name}”.`;
+      }
+      attachRequest = { resume: target.id, after: 'ended' };
+      connect();
+      return;
+    }
+    enterEndedState(reason, name, bySelf);
+  }
+
+  // What the window shows while no shell is open: what happened (as far as it
+  // is known) and the one way forward. Shown when the last shell is closed and
+  // again on every load that finds no shell on purpose.
+  function showNoShell(options = {}) {
+    const { reason = 'closed', name = '', bySelf = false, output = '' } = options;
+    updateStatus('No shell', 'neutral');
+    setFooter('No shell is open');
+    setSessionInfo('');
+    hideBanner();
+    showSessionEmpty({
+      heading: reason === 'error'
+        ? `“${name}” could not keep running`
+        : (name ? (bySelf ? `You closed “${name}”` : `“${name}” was closed`) : 'No shell is open'),
+      detail: reason === 'error'
+        ? 'Its shell exited again and again, so it was not restarted. Check $SHELL and your shell profile, then start another shell.'
+        : (name
+          ? 'No shell is open. A shell you close is gone for good; start one when you need it.'
+          : 'A shell you close is gone for good. Start one when you need it.'),
+      output
+    });
+    renderSessionChrome();
+    announceSessions();
+  }
+
+  // No shell, and none started in the background: the person stays in charge.
+  // The window keeps a shell-less connection so the row stays current and can
+  // still be acted on.
+  function enterEndedState(reason, name, bySelf) {
+    let output = '';
+    if (reason === 'error' && term) {
+      // What the shell printed before it gave up is the diagnosis. Keep the
+      // last of it readable.
+      output = String(window.__terminalOne.text?.() || '')
+        .split('\n')
+        .map((line) => line.trimEnd())
+        .filter((line) => line.trim())
+        .slice(-6)
+        .join('\n');
+    }
+    rememberSession(null);
+    ssSet(SS_SHELLLESS, '1');
+    viewerState = 'ended';
+    viewerResumed = false;
+    disposeTerminal();
+    showNoShell({ reason, name, bySelf, output });
+    abandonSocket();
+    attachRequest = { control: true };
+    connect();
+    document.getElementById('session-empty-start')?.focus();
+  }
+
+  // The shell this window remembered is not on the server: the app was
+  // restarted, or that shell was closed while the window was away. Say which
+  // is known, then land on a shell that exists, or start exactly one.
+  function onResumeFailed(msg) {
+    const failed = msg.sessionId || rememberedSession() || '';
+    const restarted = Boolean(knownEpoch && msg.epoch && msg.epoch !== knownEpoch);
+    const before = restarted ? [] : sessionList;
+    if (msg.epoch) rememberEpoch(msg.epoch);
+    rememberSession(null);
+    const live = (Array.isArray(msg.sessions) ? msg.sessions : []).filter((session) => session.id !== failed);
+    const failedName = (before.find((session) => session.id === failed) || currentSession || {}).name;
+    // Was this window opening, or moving off a shell that was closed under it?
+    const movingOff = Boolean(lastAttach && lastAttach.after === 'ended');
+    if (restarted) {
+      sessionList = [];
+      sessionKnown = false;
+    }
+    applySessionState({ ...msg, sessions: live });
+    const said = restarted
+      ? 'Townmouse was restarted, so the shells from before have ended.'
+      : `“${failedName || 'The shell this window was viewing'}” is no longer available.`;
+    const dims = fitAddon?.proposeDimensions() || { cols: 120, rows: 40 };
+    if (live.length) {
+      const target = live.slice().sort((a, b) => (b.lastViewedAt || 0) - (a.lastViewedAt || 0))[0];
+      pendingNotice = `${said} This window is now in “${target.name}”.`;
+      sendOnSocket({ type: 'resume', sessionId: target.id, cols: dims.cols, rows: dims.rows });
+      return;
+    }
+    if (movingOff) {
+      // Every other shell is gone too. That is not a fresh start: the choice
+      // of a new shell is left to the person.
+      enterEndedState('closed', failedName, false);
+      return;
+    }
+    pendingNotice = `${said} This is a new shell.`;
+    sendOnSocket({ type: 'shell', cols: dims.cols, rows: dims.rows });
   }
 
   function connect() {
@@ -1336,45 +1850,73 @@
    }
 
    userInitiatedClose = false;
-
    if (ws) {
     try { ws.close(); } catch (_) {}
    }
 
-   initTerminal();
-   updateStatus('Connecting…', 'connecting');
-   hideBanner();
+   const request = attachRequest || planInitialAttach();
+   attachRequest = null;
+   lastAttach = request;
+   if (request.control) {
+    if (viewerState !== 'ended') {
+     // Loaded with no shell on purpose: the person closed the last one. Show
+     // that, rather than a blank space where the terminal was.
+     viewerState = 'ended';
+     showNoShell();
+    }
+   } else {
+    initTerminal();
+    viewerState = 'connecting';
+    updateStatus('Connecting…', 'connecting');
+    hideBanner();
+   }
 
    const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
-   ws = new WebSocket(`${protocol}//${location.host}`);
+   // The handlers hold this socket, not the shared `ws`: an event from a
+   // socket that has been replaced must not act on the new one.
+   const socket = new WebSocket(`${protocol}//${location.host}`);
+   ws = socket;
 
-   ws.onopen = () => {
+   socket.onopen = () => {
     reconnectAttempts = 0;
     const dims = fitAddon?.proposeDimensions() || { cols: 120, rows: 40 };
-    // If we have a saved session id, try to resume it; otherwise spawn fresh.
-    const savedId = lsGet(LS_SESSION, null);
-    if (savedId) {
-     ws.send(JSON.stringify({ type: 'resume', sessionId: savedId, cols: dims.cols, rows: dims.rows }));
+    if (request.resume) {
+     // Ask for a shell the server has. If it is gone the server answers with
+     // its real list, and onResumeFailed decides what happens next.
+     socket.send(JSON.stringify({ type: 'resume', sessionId: request.resume, cols: dims.cols, rows: dims.rows }));
+    } else if (request.create) {
+     // The one way a shell is started: it was asked for, here.
+     socket.send(JSON.stringify({ type: 'shell', cols: dims.cols, rows: dims.rows }));
     } else {
-     ws.send(JSON.stringify({ type: 'shell', cols: dims.cols, rows: dims.rows }));
+     // No shell on purpose. The socket only carries the list of sessions.
+     updateStatus('No shell', 'neutral');
+     socket.send(JSON.stringify({ type: 'sessions' }));
     }
     scheduleFit();
    };
 
-   ws.onmessage = (evt) => {
+   socket.onmessage = (evt) => {
     try { handleServerMessage(JSON.parse(evt.data)); }
     catch (e) { showBanner('Malformed server message', 'error'); }
    };
 
-   ws.onerror = () => {
+   socket.onerror = () => {
     showBanner('WebSocket connection failed', 'error');
     updateStatus('WS error', 'error');
    };
 
-   ws.onclose = () => {
+   socket.onclose = () => {
+    if (ws !== socket) return;
+    rejectPendingCommands(new Error('The connection closed.'));
+    // A shell this window closed itself ends here, whether or not the
+    // server's notice reached this socket first.
+    if (closingOwn && closingOwn === currentSessionId) {
+      onSessionEnded(currentSessionId, 'closed', null);
+      return;
+    }
     if (userInitiatedClose) return;
     updateStatus('Disconnected', 'error');
-    // Leave the saved session id in place so the reconnect attempts a resume.
+    // The remembered shell stays remembered, so the reconnect resumes it.
     const delay = Math.min(1_000 * Math.pow(2, reconnectAttempts), 60_000);
     reconnectAttempts++;
     reconnectTimer = setTimeout(() => {
@@ -1383,49 +1925,22 @@
    };
   }
 
+  // Ends the shell this window is viewing. The caller has already asked; this
+  // leaves the window with no shell of its own.
   function closeConnection() {
-   userInitiatedClose = true;
+   const id = currentSessionId;
+   if (!id || viewerState !== 'live') return;
    reconnectAttempts = 0;
-
-   // Explicit close must never resume: clear the saved session id first.
-   lsDel(LS_SESSION);
-   currentSessionId = null;
-
    if (reconnectTimer) {
     clearTimeout(reconnectTimer);
     reconnectTimer = null;
    }
-
-   if (ws) {
-    try { ws.send(JSON.stringify({ type: 'close' })); } catch (_) {}
-    ws.close();
-    ws = null;
+   closingOwn = id;
+   if (sendOnSocket({ type: 'close' })) {
+    try { ws.close(); } catch (_) {}
+   } else {
+    onSessionEnded(id, 'closed', null);
    }
-
-   try { term?.dispose(); } catch (_) {}
-   cleanupTerminalResources();
-   term = null;
-   fitAddon = null;
-   sendInputFn = null;
-
-   updateStatus('Closed', 'neutral');
-   setFooter('Connection closed');
-   setSessionInfo('');
-  }
-
-  function restartConnection(sessionId) {
-   userInitiatedClose = true;
-   reconnectAttempts = 0;
-   if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
-   if (ws) {
-    try { ws.onclose = null; ws.close(); } catch (_) {}
-    ws = null;
-   }
-   currentSessionId = null;
-   if (sessionId) lsSet(LS_SESSION, sessionId);
-   else lsDel(LS_SESSION);
-   userInitiatedClose = false;
-   connect();
   }
 
   // ── Settings UI ─────────────────────────────────────────────────────────────
@@ -1545,6 +2060,7 @@
    connect();
   });
   $('#closeBtn').addEventListener('click', closeConnection);
+  $('#session-empty-start').addEventListener('click', newSession);
 
   // Re-detect on orientation change (iPhone↔iPad-like layout shifts are rare,
   // but viewport reflow should refresh the key bars).
@@ -1628,6 +2144,17 @@
     get device() { return document.body.dataset.device || detectDevice(); },
     sendData: (data) => { if (sendInputFn) sendInputFn(data); },
     fit: () => scheduleFit(),
+    // Shell sessions, for the row and the Sessions list.
+    sessions: () => sessionList.map((session) => ({ ...session })),
+    sessionView: () => ({
+      state: viewerState,
+      current: currentSession ? { ...currentSession } : null,
+      max: sessionMax,
+      known: sessionKnown,
+      resumed: viewerResumed
+    }),
+    newSession,
+    switchSession,
     toast: (msg, type = 'info') => __showToast(msg, type),
     onTermReady,
     storage: {
@@ -1666,7 +2193,7 @@
     'haptic-keys', 'keepalive', 'multi-window-sync', 'phone-landscape-focus',
     'session-lock', 'settings-sync', 'shortcut-help', 'smart-completions',
     'smart-suggest', 'split-view', 'stylus-support', 'swipe-history',
-    'swipe-sessions', 'tab-reorder', 'two-finger-menu', 'window-title'
+    'swipe-sessions', 'two-finger-menu', 'app-version', 'window-title'
   ];
   (async () => {
     const loaded = [];
@@ -1718,8 +2245,20 @@
    setStyle: applyStyle,
    termTheme: () => term && term.options.theme,
    close: closeConnection,
-   newSession: () => restartConnection(null),
-   switchSession: (id) => restartConnection(id),
+   // Shell sessions. The list is the server's; these act on it and never
+   // start a shell that was not asked for.
+   newSession,
+   switchSession,
+   closeSession,
+   renameSession,
+   sessions: () => sessionList.map((session) => ({ ...session })),
+   sessionView: () => ({
+    state: viewerState,
+    current: currentSession ? { ...currentSession } : null,
+    max: sessionMax,
+    known: sessionKnown,
+    resumed: viewerResumed
+   }),
    // Test hooks for the key bar + resume.
    detectDevice,
    visibleKeyBar: () => {
@@ -1732,7 +2271,7 @@
     const bar = (document.body.dataset.device === 'iphone' ? $('#keybarIphone') : $('#keybarIpad'));
     return bar ? bar.querySelectorAll('.kb-key').length : 0;
    },
-   savedSession: () => lsGet(LS_SESSION, null),
+   savedSession: () => rememberedSession(),
    // Attachment controls insert a shell-quoted path through the same guarded
    // input path as the keyboard and key bar.
    sendData: (data) => {

@@ -24,7 +24,13 @@ export function init(T1) {
     return `${h}h ${m}m`;
   }
 
+  // With no shell open the footer says so (the page script sets it) and is
+  // left alone: there is no shell to describe and no latency worth showing,
+  // even though the page still holds a shell-less connection.
+  const noShell = () => window.__terminalOne?.sessionView?.()?.state === 'ended';
+
   function updateFooter() {
+    if (noShell()) return;
     const parts = [];
     if (currentCommand) parts.push(currentCommand);
     if (currentCwd) parts.push(currentCwd);
@@ -49,6 +55,16 @@ export function init(T1) {
     connectedAt = Date.now();
     updateFooter();
   });
+  // The first `ready` can arrive before this module loads. Start from the
+  // session the page already has, instead of waiting for an event that has
+  // been and gone: without this the first latency tick replaced the shell and
+  // folder in the footer with the latency alone.
+  const started = window.__terminalOne?.sessionView?.();
+  if (started && started.state === 'live' && started.current) {
+    currentCommand = started.current.command || '';
+    currentCwd = started.current.cwd || '';
+    connectedAt = Date.now();
+  }
 
   // Track connection events from the global status text.
   const statusEl = document.getElementById('status');
@@ -60,6 +76,12 @@ export function init(T1) {
       } else if (text.includes('Disconnected') || text.includes('Closed') || text.includes('Exited')) {
         connectedAt = 0;
         rttMs = null;
+      } else if (text.includes('No shell')) {
+        // No shell is open, so there is no shell for the footer to describe.
+        connectedAt = 0;
+        rttMs = null;
+        currentCommand = '';
+        currentCwd = '';
       }
       updateFooter();
     });
@@ -85,6 +107,7 @@ export function init(T1) {
   let pingInFlight = false;
   setInterval(() => {
     if (pingInFlight) return;
+    if (noShell()) return;
     const ws = T1.ws || window.__terminalOne?.ws;
     if (ws && ws.readyState === WebSocket.OPEN) {
       const start = performance.now();

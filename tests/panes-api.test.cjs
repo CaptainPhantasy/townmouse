@@ -17,6 +17,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { spawn } = require('child_process');
+const { ownerCookie: mintOwnerCookie, pageHeaders } = require('./helpers/owner-page.cjs');
 
 const ROOT = path.resolve(__dirname, '..');
 const APP_PORT = 11371;
@@ -78,15 +79,9 @@ async function check(name, fn) {
 
 let ownerCookie = '';
 
+// Opened once, as a browser opens it; the server runs once for this file.
 async function getOwnerCookie() {
-  if (ownerCookie) return ownerCookie;
-  const page = await fetch(`${BASE}/panes.html`, { headers: { Accept: 'text/html' } });
-  const cookies = typeof page.headers.getSetCookie === 'function'
-    ? page.headers.getSetCookie()
-    : [page.headers.get('set-cookie')];
-  const line = (cookies || []).filter(Boolean).find((value) => value.startsWith('townmouse_owner='));
-  if (!line) throw new Error('owner page did not set the owner cookie');
-  ownerCookie = line.split(';')[0];
+  if (!ownerCookie) ownerCookie = await mintOwnerCookie(BASE);
   return ownerCookie;
 }
 
@@ -94,7 +89,7 @@ async function request(method, route, options = {}) {
   const { body, token, timeoutMs = 30000 } = options;
   const headers = {};
   if (token) headers[TOKEN_HEADER] = token;
-  else headers.Cookie = await getOwnerCookie();
+  else Object.assign(headers, pageHeaders(await getOwnerCookie()));
   if (body !== undefined) headers['Content-Type'] = 'application/json';
   const response = await fetch(BASE + route, {
     method,

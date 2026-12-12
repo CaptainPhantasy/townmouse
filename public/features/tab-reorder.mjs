@@ -3,6 +3,14 @@
  *
  * Session tabs in the header can be dragged to reorder; the new order is
  * persisted to localStorage.
+ *
+ * Retired on 2026-11-28 and no longer loaded by public/index.html. The code
+ * below is kept as it was. It did not work as described: the saved order was
+ * never read back, so the next re-render undid a drag; only a mouse could
+ * reach it; and it moved a chip's button out of the wrapper that now carries
+ * the chip's close control. The row's order is the server's (creation order)
+ * and sessions are told apart by name. Do not re-add it to FEATURE_MODULES as
+ * it stands.
  */
 const LS_ORDER = 'terminalone.sessionOrder';
 

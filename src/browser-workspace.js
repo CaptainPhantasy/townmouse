@@ -86,14 +86,14 @@ function installBrowserWorkspace(app) {
   const attachOrLaunch = async ({ unsandboxed, chrome }) => {
     let profile = profileDir();
     try {
-      await fs.promises.mkdir(profile, { recursive: true });
+      await fs.promises.mkdir(profile, { recursive: true, mode: 0o700 });
     } catch (_) { /* the launch below reports a usable error */ }
 
     activeProfile = profile;
     const owner = await readOwner(profile);
     if (owner && owner.pid !== process.pid && pidAlive(owner.pid)) {
       profile = `${profile}-${process.env.PORT || 'alt'}`;
-      try { await fs.promises.mkdir(profile, { recursive: true }); } catch (_) { /* reported at launch */ }
+      try { await fs.promises.mkdir(profile, { recursive: true, mode: 0o700 }); } catch (_) { /* reported at launch */ }
       activeProfile = profile;
     }
 
@@ -145,11 +145,17 @@ function installBrowserWorkspace(app) {
 
   const writeAgentSession = async (cookies) => {
     try {
-      await fs.promises.mkdir(currentProfile(), { recursive: true });
+      // The jar holds live session cookies. Owner-only, like the other secret
+      // files this project writes.
+      await fs.promises.mkdir(currentProfile(), { recursive: true, mode: 0o700 });
+      const file = agentSessionPath();
       await fs.promises.writeFile(
-        agentSessionPath(),
-        JSON.stringify({ savedAt: new Date().toISOString(), cookies })
+        file,
+        JSON.stringify({ savedAt: new Date().toISOString(), cookies }),
+        { mode: 0o600 }
       );
+      // writeFile's mode only applies when it creates the file.
+      await fs.promises.chmod(file, 0o600).catch(() => {});
     } catch (_) { /* best effort */ }
   };
 
@@ -177,7 +183,7 @@ function installBrowserWorkspace(app) {
     return new Set(cookies.map(cookieKey));
   };
 
-  const saveAgentSession = async (s) => {
+  const reconcileAgentSession = async (s) => {
     try {
       // Reconcile this tab against what it started with, rather than replacing
       // the file. A cookie this tab deleted disappears from the saved set, while
@@ -194,6 +200,18 @@ function installBrowserWorkspace(app) {
       for (const cookie of current) byKey.set(cookieKey(cookie), cookie);
       await writeAgentSession([...byKey.values()]);
     } catch (_) { /* best effort */ }
+  };
+
+  // Reconcile is read-modify-write. Two panes closing at once would both read
+  // the same file and the later write would discard the earlier pane's logins,
+  // so the whole operation runs in one chain.
+  let agentSessionWrite = Promise.resolve();
+  const saveAgentSession = (s) => {
+    const next = agentSessionWrite
+      .then(() => reconcileAgentSession(s))
+      .catch(() => {});
+    agentSessionWrite = next;
+    return next;
   };
 
   // Ownership: two servers on one account must not share one browser. A live

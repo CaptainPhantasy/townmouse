@@ -164,7 +164,9 @@ instance per profile directory, so this browser runs beside the operator's own
 Chrome — different process, different cookies — and never opens, reuses or
 closes the operator's profile. The browser is visible by default so a person can
 watch, sign in, or take over; `TOWNMOUSE_CHROME_HEADLESS=1` runs it without a
-window, and CI sets that itself.
+window, and CI sets that itself. A host with no display — a container, a CI
+runner, a headless server — chooses the windowless mode too, because a visible
+browser cannot start there.
 
 ## Validation
 

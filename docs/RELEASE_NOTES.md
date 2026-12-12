@@ -27,7 +27,7 @@ Townmouse embeds TerminalOne as its terminal engine. TerminalOne remains the sta
 
 **Terminal.** A real PTY through TerminalOne: your shell, session resume, key bar, themes, and the existing feature modules. The session pill opens a switcher with every named shell and a New session action; the footer shows the shell, working directory, and uptime.
 
-**Browser tabs.** Every tab is an isolated Chromium context on the terminal host. Human tabs start private. Share a tab read-only, or hand over control through a bearer token.
+**Browser tabs.** Every tab is an isolated context on the terminal host. Human tabs start private. Share a tab read-only, or hand over control through a bearer token. The browser is a real Chrome running against its own profile directory, so it stays signed in between runs without borrowing your logins — the Chrome you use yourself is never opened.
 
 **Agent browser.** A separate context that keeps running when its view is hidden. In the pane workspace the agent gets native access; the legacy single-browser view still documents its bearer-token path.
 

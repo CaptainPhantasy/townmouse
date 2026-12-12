@@ -194,7 +194,15 @@ const FRAME_PAGE = `<!doctype html><html><head><meta charset="utf-8"><title>Nest
 function startApp(stateDir) {
   const app = spawn(process.execPath, [path.join(ROOT, 'src', 'server.js')], {
     cwd: ROOT,
-    env: { ...process.env, PORT: String(APP_PORT), TOWNMOUSE_STATE_DIR: stateDir },
+    env: {
+      ...process.env,
+      PORT: String(APP_PORT),
+      TOWNMOUSE_STATE_DIR: stateDir,
+      // Keep the test's browser off the installed profile, or it would
+      // attach to a live server's browser and share its state.
+      TOWNMOUSE_CHROME_PROFILE: path.join(stateDir, 'browser-profile'),
+      TOWNMOUSE_CHROME_HEADLESS: '1'
+    },
     stdio: ['ignore', 'pipe', 'pipe']
   });
   app.stdout.on('data', (chunk) => { appLog += chunk; });

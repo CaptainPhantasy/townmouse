@@ -27,7 +27,7 @@ Townmouse embeds TerminalOne as its terminal engine. TerminalOne remains the sta
 
 **Terminal.** A real PTY through TerminalOne: your shell, session resume, key bar, themes, and the existing feature modules. The session pill opens a switcher with every named shell and a New session action; the footer shows the shell, working directory, and uptime.
 
-**Browser tabs.** Every tab is an isolated Chromium context on the terminal host. Human tabs start private. Share a tab read-only, or hand over control through a bearer token.
+**Browser tabs.** Every tab is an isolated context on the terminal host. Human tabs start private. Share a tab read-only, or hand over control through a bearer token. The browser is a real Chrome running against its own profile directory, so it stays signed in between runs without borrowing your logins — the Chrome you use yourself is never opened.
 
 **Agent browser.** A separate context that keeps running when its view is hidden. In the pane workspace the agent gets native access; the legacy single-browser view still documents its bearer-token path.
 
@@ -57,6 +57,15 @@ A terminal and a browser are the two halves of getting work done on a machine. T
 That is the pitch. The rest is details.
 
 ---
+
+---
+
+## 0.5.0 — A real browser, with its own keys to the house (2026-12-12)
+
+- **The browser is Chrome, not a stand-in.** Panes drive an installed Chrome against a profile of their own, in a window a person can watch, sign in to, or take the mouse in. The headless download used before was flagged on sight. An installed Chrome, Chromium, Edge or Brave is used first; `TOWNMOUSE_CHROME_APP` names the application and `TOWNMOUSE_CHROME_PROFILE` the profile.
+- **Your Chrome stays yours.** A separate profile directory is a separate Chrome. Your windows, tabs and sessions are never opened, reused or closed, and a second server on the same account takes its own profile rather than sharing one under your feet.
+- **Signing in sticks.** Agent tabs save their cookies and start signed in next time; human tabs stay private and are never saved. A logout stays a logout, a renewed session keeps its later deadline, and a page that cannot be read is never mistaken for one that signed out.
+- **A window that does not grab.** Screenshot polling no longer raises a headed pane over what you are doing. Headless remains for CI and for hosts with no display, where it is chosen for you.
 
 ## 0.4.0 — It says what it is, and stays where you put it (2026-11-29)
 
@@ -99,7 +108,7 @@ A patch release for two boundaries found after 0.2.0 was tagged:
 
 Townmouse was seeded on 2026-11-14 from TerminalOne commit `dd0cbde6` ("Preserve recovered TerminalOne glass browser workspace"), originally branch `dot/recover-terminalone-20261114`. The engine stays the canonical simple PTY. The browser workspace, agent browser, view/control grants, and workspace interface live here; they do not go upstream into TerminalOne.
 
-Product version: 0.4.0, released 2026-11-29.
+Product version: 0.5.0, released 2026-12-12.
 
 ---
 
@@ -200,7 +209,7 @@ Townmouse is AGPL-3.0-only. If you run this software, or a modified version of i
 │  DOCUMENT METADATA                                        │
 ├──────────────────────────────────────────────────────────┤
 │  Classification:   Pre-Release Notes                      │
-│  Product:          Townmouse 0.4.0 (2026-11-29)           │
+│  Product:          Townmouse 0.5.0 (2026-12-12)           │
 │  Engine:           TerminalOne v1.0.0 (2026-06-22)        │
 │  Cat Supervision:  Bella Approved (keyboard walked on)    │
 │  Bowser Status:    Monitoring routers, sitting on tabs    │

@@ -38,15 +38,18 @@ so the two products run side by side on one machine.
   between the browser and the terminal. Browser viewports reflow to the pane,
   and dropped or pasted files upload once and arrive in the terminal as a real
   path.
-- **Browser.** Real Chromium pages on the terminal host, each in its own context
-  with its own cookies, not an iframe wearing a trench coat. The pane workspace
-  is the native way to use them; the single-browser workspace remains for
-  compatibility.
-- **Agent browser.** A separate context with control granted. Hide view keeps it
-  running headless; reopen Agent to observe the same context. In the pane
-  workspace, the agent works through the injected environment, on its own panes
-  and on the owner's panes the owner has granted. The single-browser view keeps
-  its bearer-token path for compatibility.
+- **Browser.** Real browser pages on the terminal host, each in its own context
+  with its own cookies, not an iframe wearing a trench coat. The browser is a
+  real Chrome by default, running against its own profile directory, so the
+  Chrome you already use is never opened or reused. The pane workspace is the
+  native way to use them; the single-browser workspace remains for
+  compatibility. Agent tabs keep their logins between runs; human tabs stay
+  private.
+- **Agent browser.** A separate context with control granted. Hiding the view
+  keeps it running in the background; reopen Agent to observe the same context.
+  In the pane workspace, the agent works through the injected environment, on its
+  own panes and on the owner's panes the owner has granted. The single-browser
+  view keeps its bearer-token path for compatibility.
 - **Three layouts.** Desktop sidebar, tablet rail, phone bottom navigation. The
   phone shows one task surface at a time; its key bar collapses to one row and
   expands on demand. After seven seconds without a touch, the phone chrome drops
@@ -70,11 +73,21 @@ and folds the key bar into a compact row.
 ## Requirements (Or: The parts you actually need)
 
 Node.js 22.x (preferred; 22–26 are accepted) and npm on macOS or Linux. Puppeteer
-is a production dependency because browser tabs and panes are real Chromium
-pages; `npm ci` downloads a compatible Chromium. If that download is skipped —
-npm 12 skips dependency install scripts by default — TownMouse falls back to an
-installed Chrome, Chromium, Edge, or Brave. Set `TERMINALONE_CHROME` to choose a
-specific binary. `GET /health` reports which engine resolved. The pages need a
+is a production dependency because browser tabs and panes are real pages.
+TownMouse uses an installed Chrome, Chromium, Edge, or Brave when one exists, and
+falls back to Puppeteer's downloaded build only when none does: that download is
+Chrome for Testing, which carries its own fingerprint and no profile history.
+`TERMINALONE_CHROME` names a specific binary; `TOWNMOUSE_CHROME_APP` names an
+application such as Chrome Beta. `GET /health` reports which engine resolved.
+
+The browser keeps its own profile directory, so it stays signed in between runs
+and never touches the Chrome profile you use yourself. On macOS that is
+`~/Library/Application Support/Townmouse/browser-profile`, on Linux
+`~/.local/share/townmouse/browser-profile`; `TOWNMOUSE_CHROME_PROFILE` moves it.
+It opens in a window by default, so you can watch, sign in, or take over.
+`TOWNMOUSE_CHROME_HEADLESS=1` runs it without a window, and TownMouse chooses
+that itself in CI and on any host with no display.
+The pages need a
 browser that marks its own requests: Chrome 76 or later, Safari 16.4 or later,
 or Firefox 90 or later.
 
@@ -240,7 +253,7 @@ The pane workspace is the native path for agent work. Open `/panes.html`,
 `/panes`, or **Panes** in the workspace sidebar.
 
 A workspace tab holds up to four panes in a 2x2 grid. Each pane is a live PTY
-terminal or a live headless-browser page. Tabs are created by the human or by
+terminal or a live browser page. Tabs are created by the human or by
 the orchestrator, and every tab can hold a different mix. The server caps the
 workspace at 24 tabs and four panes per tab, with 24 terminal panes. The browser
 runtime caps open browser contexts at 32. That gives a runaway agent a ceiling
@@ -257,7 +270,7 @@ selects one, `Alt+Arrow` moves pane focus, `Alt+Shift+Arrow` reorders a pane,
 header to reorder it, or drag the divider between panes to resize them.
 
 Browser panes accept clicks, wheel scrolling, touch-drag scrolling, typing,
-Back, Forward, Reload, and an address. The browser is a real Chromium page
+Back, Forward, Reload, and an address. The browser is a real browser page
 rendered by the server, and its viewport reflows to the pane's actual size so
 text wraps at the pane edge. `alert`/`confirm`/`prompt` dialogs wait for an
 answer in a pane card (or `panes pane dialog`) instead of deadlocking the page.
@@ -446,8 +459,8 @@ back. The mascot stays in the navigation rail. On a phone, the tab strip,
 address bar, and type row sit at the bottom above the remote keyboard; the
 address bar carries back, forward, reload, and Go.
 
-The agent browser is a separate context with control granted. Hide view keeps it
-running headless; reopen Agent to observe the same context. Its bearer-token API
+The agent browser is a separate context with control granted. Hiding the view
+keeps it running in the background; reopen Agent to observe the same context. Its bearer-token API
 is documented in [docs/browser-workspace.md](docs/browser-workspace.md). For
 agent work in the pane workspace, use the injected environment and
 `scripts/panes` instead; there is no connection code to copy.
@@ -456,9 +469,11 @@ agent work in the pane workspace, use the injected environment and
 
 - The terminal runs with your account's permissions. Keep the server on loopback
   unless an authenticated proxy is in front.
-- Browser tabs and panes are isolated Chromium contexts with their own cookies,
-  not your personal Safari or Chrome profile. They are not a security boundary
-  against a process that already has unrestricted access to the host.
+- Browser tabs and panes are isolated contexts with their own cookies, stored in
+  Townmouse's own profile directory — not your personal Safari or Chrome profile,
+  which is never opened. That directory holds live session cookies, so treat it
+  as a secret. Contexts are not a security boundary against a process that
+  already has unrestricted access to the host.
 - Grants protect cooperative API clients. They do not protect against a hostile
   process with host access.
 - On the pane workspace, a pane the person opens is Private to agents until they

@@ -157,6 +157,11 @@ TOWNMOUSE_VERSION=$(node -p "require('./package.json').version") \
 docker run --rm -p 127.0.0.1:11002:11002 -v townmouse-home:/home/node/.townmouse -v townmouse-config:/home/node/.config/terminalone townmouse
 ```
 
+The image keeps the browser profile inside the `townmouse-home` volume
+(`TOWNMOUSE_CHROME_PROFILE=/home/node/.townmouse/browser-profile`), so replacing
+the container keeps saved browser logins. If you mount that volume elsewhere,
+keep this path inside it or the jar is lost on upgrade.
+
 The host port may differ from the container port; the request boundary accepts
 loopback hostnames on any port and still enforces same-origin. Publish only to
 host loopback. Mount project directories explicitly; the terminal starts in

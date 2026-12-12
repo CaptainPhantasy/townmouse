@@ -1,8 +1,11 @@
 'use strict';
 const crypto = require('crypto');
+const fs = require('fs');
+const path = require('path');
 const puppeteer = require('puppeteer');
 const dom = require('./browser-dom');
 const { resolveChrome, missingBrowserMessage } = require('./chrome-resolve');
+const { profileDir, headless: useHeadless } = require('./chrome-profile');
 const { ownerPageRefusal } = require('./owner-page');
 
 // How many past observations a session keeps. Enough for an agent to compare a
@@ -92,6 +95,17 @@ const STATUS_HTTP = {
   unconfirmed: 200
 };
 
+/**
+ * Whether a pid still exists. Permission is not absence: a live process owned
+ * by another user refuses the signal with EPERM, and treating that as "gone"
+ * would let two servers share one browser.
+ */
+function pidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try { process.kill(pid, 0); return true; }
+  catch (error) { return error.code === 'EPERM'; }
+}
+
 function installBrowserWorkspace(app) {
   const humanKey = crypto.randomBytes(32).toString('hex');
   const MAX_BROWSER_TABS = 32;
@@ -112,6 +126,204 @@ function installBrowserWorkspace(app) {
       : { engine: 'missing', path: null, source: null };
   };
 
+
+  // The browser runs against its own profile directory, so it is a separate
+  // Chrome instance from the one the operator is using. Their profile, windows
+  // and sessions are never opened, reused or closed by this workspace.
+  //
+  // Chrome is a singleton per profile directory, so a second launch into a live
+  // profile fails. Reuse our own leftover instance when one is still running,
+  // and launch only when there is none.
+  const runningDebugPort = async (profile) => {
+    try {
+      const raw = await fs.promises.readFile(path.join(profile, 'DevToolsActivePort'), 'utf8');
+      const port = Number((String(raw).match(/^[0-9]+/) || [])[0]);
+      if (!Number.isInteger(port) || port <= 0) return null;
+      const probe = await fetch(`http://127.0.0.1:${port}/json/version`, {
+        signal: AbortSignal.timeout(1500)
+      });
+      return probe.ok ? port : null;
+    } catch (_) {
+      return null;
+    }
+  };
+
+  const attachOrLaunch = async ({ unsandboxed, chrome }) => {
+    let profile = profileDir();
+    try {
+      await fs.promises.mkdir(profile, { recursive: true, mode: 0o700 });
+    } catch (_) { /* the launch below reports a usable error */ }
+
+    activeProfile = profile;
+    const owner = await readOwner(profile);
+    if (owner && owner.pid !== process.pid && pidAlive(owner.pid)) {
+      profile = `${profile}-${process.env.PORT || 'alt'}`;
+      try { await fs.promises.mkdir(profile, { recursive: true, mode: 0o700 }); } catch (_) { /* reported at launch */ }
+      activeProfile = profile;
+    }
+
+    const port = await runningDebugPort(profile);
+    if (port) {
+      try {
+        const attached = await puppeteer.connect({ browserURL: `http://127.0.0.1:${port}` });
+        await claimOwnership(profile);
+        return attached;
+      } catch (_) { /* a stale port file; fall through to a fresh launch */ }
+    }
+
+    const launched = await puppeteer.launch({
+      // A real browser on the operator's display: they can watch the work, sign
+      // in when a site asks, and take the mouse for a step that needs a human.
+      // Headless is for CI and tests, where there is no window to draw.
+      headless: useHeadless(),
+      userDataDir: profile,
+      args: [
+        ...(unsandboxed ? ['--no-sandbox', '--disable-setuid-sandbox'] : []),
+        '--disable-dev-shm-usage', '--disable-gpu', '--disable-background-timer-throttling',
+        '--disable-renderer-backgrounding', '--disable-backgrounding-occluded-windows',
+        '--no-first-run', '--no-default-browser-check'
+      ],
+      ...(chrome ? { executablePath: chrome.path } : {})
+    });
+    await claimOwnership(profile);
+    return launched;
+  };
+
+
+  // An agent tab is an isolated context, and an isolated context writes nothing
+  // to the profile directory. Without a saved cookie jar the agent signs in
+  // again on every restart, which is the failure this change exists to remove.
+  // The agent's cookies are saved into the profile and restored into each new
+  // agent context. Human tabs are never saved and never seeded from this file.
+  // The directory this instance actually launched against, which differs from
+  // the shared default when another server owns it.
+  let activeProfile = null;
+  const currentProfile = () => activeProfile || profileDir();
+  const agentSessionPath = () => path.join(currentProfile(), 'agent-session.json');
+
+  const readAgentSession = async () => {
+    try {
+      const parsed = JSON.parse(await fs.promises.readFile(agentSessionPath(), 'utf8'));
+      return Array.isArray(parsed.cookies) ? parsed.cookies : [];
+    } catch (_) { return []; }
+  };
+
+  const writeAgentSession = async (cookies) => {
+    try {
+      // The jar holds live session cookies. Owner-only, like the other secret
+      // files this project writes.
+      await fs.promises.mkdir(currentProfile(), { recursive: true, mode: 0o700 });
+      const file = agentSessionPath();
+      await fs.promises.writeFile(
+        file,
+        JSON.stringify({ savedAt: new Date().toISOString(), cookies }),
+        { mode: 0o600 }
+      );
+      // writeFile's mode only applies when it creates the file.
+      await fs.promises.chmod(file, 0o600).catch(() => {});
+    } catch (_) { /* best effort */ }
+  };
+
+  // Returns the cookies, or null when the page cannot be read. An empty list
+  // means "this page has no cookies" and is authoritative; null means "no
+  // answer", which must never be mistaken for a page that deleted everything.
+  const exportCookies = async (page) => {
+    try {
+      const cdp = await page.createCDPSession();
+      const { cookies } = await cdp.send('Network.getAllCookies');
+      await cdp.detach();
+      return cookies || [];
+    } catch (_) { return null; }
+  };
+
+  const cookieKey = (c) => c.name + '|' + c.domain + '|' + c.path;
+  // Everything that can change without the name changing: a site that renews
+  // a login reissues the same value with a later expiry.
+  const cookieStamp = (c) => [c.value, c.expires, c.session ? '1' : '0', c.secure ? '1' : '0', c.httpOnly ? '1' : '0'].join('|');
+
+  // Returns the keys this tab started with, so a later save can tell an
+  // addition from a deletion instead of guessing.
+  const restoreAgentSession = async (page) => {
+    const cookies = await readAgentSession();
+    if (!cookies.length) return new Map();
+    try {
+      const cdp = await page.createCDPSession();
+      await cdp.send('Network.setCookies', { cookies });
+      await cdp.detach();
+    } catch (_) { /* an unreadable jar must not block the tab */ }
+    return new Map(cookies.map((c) => [cookieKey(c), cookieStamp(c)]));
+  };
+
+  const reconcileAgentSession = async (s) => {
+    try {
+      // Reconcile this tab against what it started with, rather than replacing
+      // the file. A cookie this tab deleted disappears from the saved set, while
+      // cookies other tabs signed in to are left alone — including tabs that
+      // already closed, whose logins are only in the file.
+      const base = await readAgentSession();
+      const restored = s.restoredCookieValues || new Map();
+      const current = await exportCookies(s.page);
+      // A closed or crashed page is not a page that signed out. Leave the
+      // saved jar exactly as it was.
+      if (!current) return;
+      const currentKeys = new Set(current.map(cookieKey));
+      const byKey = new Map(base.map((c) => [cookieKey(c), c]));
+      for (const key of restored.keys()) {
+        if (!currentKeys.has(key)) byKey.delete(key);
+      }
+      for (const cookie of current) {
+        const key = cookieKey(cookie);
+        // A pane that never touched this cookie must not overwrite a newer
+        // value another pane already saved.
+        if (restored.has(key) && restored.get(key) === cookieStamp(cookie)) continue;
+        byKey.set(key, cookie);
+      }
+      await writeAgentSession([...byKey.values()]);
+    } catch (_) { /* best effort */ }
+  };
+
+  // A person can close the pane with Chrome's own close button, which never
+  // reaches the application's close path. Saving shortly after each navigation
+  // keeps the login on disk before that can happen.
+  const scheduleAgentSave = (s) => {
+    if (s.kind !== 'agent') return;
+    if (s.saveTimer) clearTimeout(s.saveTimer);
+    s.saveTimer = setTimeout(() => { saveAgentSession(s).catch(() => {}); }, 2000);
+    if (typeof s.saveTimer.unref === 'function') s.saveTimer.unref();
+  };
+
+  // Reconcile is read-modify-write. Two panes closing at once would both read
+  // the same file and the later write would discard the earlier pane's logins,
+  // so the whole operation runs in one chain.
+  let agentSessionWrite = Promise.resolve();
+  const saveAgentSession = (s) => {
+    const next = agentSessionWrite
+      .then(() => reconcileAgentSession(s))
+      .catch(() => {});
+    agentSessionWrite = next;
+    return next;
+  };
+
+  // Ownership: two servers on one account must not share one browser. A live
+  // owner is not an abandoned browser, and attaching would let either server
+  // close the other's panes, so the second instance takes its own directory.
+  const browserOwnerPath = (profile) => path.join(profile, 'owner.json');
+
+  const readOwner = async (profile) => {
+    try { return JSON.parse(await fs.promises.readFile(browserOwnerPath(profile), 'utf8')); }
+    catch (_) { return null; }
+  };
+
+  const claimOwnership = async (profile) => {
+    try {
+      const port = await runningDebugPort(profile);
+      await fs.promises.writeFile(
+        browserOwnerPath(profile),
+        JSON.stringify({ pid: process.pid, port, startedAt: new Date().toISOString() })
+      );
+    } catch (_) { /* advisory only */ }
+  };
+
   const engine = () => {
     if (!browserPromise) {
       // Keep Chromium's renderer sandbox by default. Containers and CI runners
@@ -121,15 +333,7 @@ function installBrowserWorkspace(app) {
       // A packaged install may have neither Puppeteer's download (npm 12 skips
       // install scripts) nor a configured path; find an existing browser first.
       const chrome = resolveEngine();
-      browserPromise = puppeteer.launch({
-        headless: true,
-        args: [
-          ...(unsandboxed ? ['--no-sandbox', '--disable-setuid-sandbox'] : []),
-          '--disable-dev-shm-usage', '--disable-gpu', '--disable-background-timer-throttling',
-          '--disable-renderer-backgrounding', '--disable-backgrounding-occluded-windows'
-        ],
-        ...(chrome ? { executablePath: chrome.path } : {})
-      }).then((browser) => {
+      browserPromise = attachOrLaunch({ unsandboxed, chrome }).then((browser) => {
         browser.on('disconnected', () => {
           browserPromise = null;
           // Every session belonged to the dead browser. Clearing the map lets
@@ -545,6 +749,7 @@ function installBrowserWorkspace(app) {
       context = await (await engine()).createBrowserContext();
       const page = await context.newPage();
       await page.setViewport({ width: 1280, height: 800 });
+      const restoredCookieValues = kind === 'agent' ? await restoreAgentSession(page) : new Map();
       s = initSession({
         id: crypto.randomUUID(),
         token: crypto.randomBytes(32).toString('hex'),
@@ -556,12 +761,17 @@ function installBrowserWorkspace(app) {
         permission: kind === 'agent' ? 'control' : 'private',
         internal: true
       });
+      s.restoredCookieValues = restoredCookieValues;
       wireSession(s);
       // Register before navigation. A page that opens a dialog on load would
       // otherwise block goto while the pane is invisible and impossible to
       // answer; the snapshot route can now return the dialog immediately.
       sessions.set(s.id, s);
-      page.once('close', () => sessions.delete(s.id));
+      page.once('close', () => {
+        if (s.saveTimer) clearTimeout(s.saveTimer);
+        sessions.delete(s.id);
+      });
+      page.on('framenavigated', () => scheduleAgentSave(s));
       if (url) {
         s.navigation = page.goto(address(url), { waitUntil: 'domcontentloaded', timeout: 30000 })
           .then(() => page.title())
@@ -853,7 +1063,9 @@ function installBrowserWorkspace(app) {
         page: { ...currentPage(s), scrollX: 0, scrollY: 0 }
       };
     }
-    await s.page.bringToFront();
+    // Pane polling captures about once a second. Raising a headed window each
+    // time would fight the operator for focus; only do it when windowless.
+    if (useHeadless()) await s.page.bringToFront();
     const picture = await takePicture(s);
     await refreshTitle(s);
     // A cheap position read: the full layout signature is only needed when
@@ -992,7 +1204,10 @@ function installBrowserWorkspace(app) {
       if (s.pendingDialog) {
         history = await historyState(s);
       } else {
-        await s.page.bringToFront();
+        // Bringing a headed window forward on every poll would fight the operator
+      // for focus: the pane poller captures about once a second. Capture works
+      // on a background page, so only raise it when there is no window to disturb.
+      if (useHeadless()) await s.page.bringToFront();
         image = (await capture(s)).data;
         // An agent's capture is never made to wait for a viewer's pictures,
         // but it is counted against every pane's allowance.
@@ -1530,6 +1745,10 @@ function installBrowserWorkspace(app) {
     const s = sessions.get(id);
     if (!s) return false;
     clearTimeout(s.dialogTimer);
+    // Save before the context dies: closing the context is what discards the
+    // isolated context's cookies, and every close path comes through here.
+    if (s.saveTimer) clearTimeout(s.saveTimer);
+    if (s.kind === 'agent') await saveAgentSession(s);
     sessions.delete(id);
     settlePictures(s);
     await s.context.close();
@@ -1590,6 +1809,7 @@ function installBrowserWorkspace(app) {
       const page = await context.newPage();
       await page.setViewport({ width: 1280, height: 800 });
       const kind = req.body.kind === 'agent' ? 'agent' : 'human';
+      const restoredCookieValues = kind === 'agent' ? await restoreAgentSession(page) : new Map();
       s = initSession({
         id: crypto.randomUUID(),
         token: crypto.randomBytes(32).toString('hex'),
@@ -1600,6 +1820,7 @@ function installBrowserWorkspace(app) {
         height: 800,
         permission: kind === 'agent' ? 'control' : 'private'
       });
+      s.restoredCookieValues = restoredCookieValues;
       wireSession(s);
       sessions.set(s.id, s);
       page.once('close', () => sessions.delete(s.id));
@@ -1694,14 +1915,14 @@ function installBrowserWorkspace(app) {
   app.delete('/api/browser/:id', route(async (req, res) => {
     if (!human(req)) deny('Only the owner can close tabs.');
     const s = session(req);
-    clearTimeout(s.dialogTimer);
-    sessions.delete(s.id);
-    settlePictures(s);
-    await s.context.close();
+    await closeTabInternal(s.id);
     res.json({ closed: true });
   }));
 
   const closeAll = async () => {
+    for (const s of sessions.values()) {
+      if (s.kind === 'agent') await saveAgentSession(s);
+    }
     for (const s of sessions.values()) settlePictures(s);
     sessions.clear();
     if (browserPromise) await (await browserPromise).close();
@@ -1730,4 +1951,4 @@ function installBrowserWorkspace(app) {
   };
 }
 
-module.exports = { installBrowserWorkspace };
+module.exports = { installBrowserWorkspace, pidAlive };

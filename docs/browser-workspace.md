@@ -189,10 +189,12 @@ not part of the installed package.
 
 ## Runtime and trust
 
-Puppeteer is a production dependency; `npm ci` downloads its compatible
-Chromium. `TERMINALONE_CHROME` can select an operator-installed compatible
-binary. The name is a compatibility holdover; the binary it points at is just
-Chromium. Use the pinned runtime by default.
+Browser panes drive a real Chrome with its own profile directory. Engine
+resolution is `TERMINALONE_CHROME`, then `TOWNMOUSE_CHROME_APP`, then an
+installed Chrome, Chromium, Edge or Brave, then Puppeteer's downloaded build.
+The installed browser wins because the download is Chrome for Testing: its own
+fingerprint, no profile history, and the build sites flag first. Puppeteer stays
+a production dependency for that fallback.
 
 The existing loopback listener and request-origin checks protect workspace
 routes. User control keys stay in page memory and are never embedded in page
@@ -203,9 +205,33 @@ unrestricted access to the host shell or the browser owner's application. The
 local server has the user's existing authority. Keep remote access behind the
 existing authenticated proxy in [PACKAGING.md](PACKAGING.md).
 
-Browser sessions and grants are in memory. Restarting the server closes them;
-saved browser profiles and seamless session persistence are not implemented. No,
-"seamless" is not a feature we are hiding. It does not exist.
+Sessions and grants are in memory; a restart closes open tabs and revokes grants.
+The browser profile itself is saved: `~/Library/Application Support/Townmouse/browser-profile`
+on macOS, `~/.local/share/townmouse/browser-profile` on Linux, or wherever
+`TOWNMOUSE_CHROME_PROFILE` points. That directory holds live session cookies.
+Treat it as a secret and keep it out of repositories, backups and evidence.
+
+The separate profile is what keeps this instance independent. Chrome is one
+instance per profile directory, so this browser runs beside the operator's own
+Chrome — different process, different cookies — and never opens, reuses or
+closes the operator's profile. The browser is visible by default so a person can
+watch, sign in, or take over; `TOWNMOUSE_CHROME_HEADLESS=1` runs it without a
+window, and CI sets that itself. A host with no display — a container, a CI
+runner, a headless server — chooses the windowless mode too, because a visible
+browser cannot start there.
+
+Agent tabs keep their logins. An isolated context writes nothing to the profile,
+so the agent's cookies are saved to `agent-session.json` in the profile directory
+when a tab closes and restored into each new agent tab. Human tabs are never
+saved from that file and never seeded by it, so they stay private.
+
+One server owns the browser for a profile. A second server on the same account
+takes a profile suffixed with its port instead of attaching to a browser another
+live server is using, so stopping one server cannot close the other's panes.
+
+Screenshot polling does not raise a headed window. Panes are captured in the
+background, so the browser cannot take focus from the operator about once a
+second while they are signing in or reading.
 
 ## Validation
 

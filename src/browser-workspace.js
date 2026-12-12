@@ -172,6 +172,9 @@ function installBrowserWorkspace(app) {
   };
 
   const cookieKey = (c) => c.name + '|' + c.domain + '|' + c.path;
+  // Everything that can change without the name changing: a site that renews
+  // a login reissues the same value with a later expiry.
+  const cookieStamp = (c) => [c.value, c.expires, c.session ? '1' : '0', c.secure ? '1' : '0', c.httpOnly ? '1' : '0'].join('|');
 
   // Returns the keys this tab started with, so a later save can tell an
   // addition from a deletion instead of guessing.
@@ -183,7 +186,7 @@ function installBrowserWorkspace(app) {
       await cdp.send('Network.setCookies', { cookies });
       await cdp.detach();
     } catch (_) { /* an unreadable jar must not block the tab */ }
-    return new Map(cookies.map((c) => [cookieKey(c), c.value]));
+    return new Map(cookies.map((c) => [cookieKey(c), cookieStamp(c)]));
   };
 
   const reconcileAgentSession = async (s) => {
@@ -207,7 +210,7 @@ function installBrowserWorkspace(app) {
         const key = cookieKey(cookie);
         // A pane that never touched this cookie must not overwrite a newer
         // value another pane already saved.
-        if (restored.has(key) && restored.get(key) === cookie.value) continue;
+        if (restored.has(key) && restored.get(key) === cookieStamp(cookie)) continue;
         byKey.set(key, cookie);
       }
       await writeAgentSession([...byKey.values()]);

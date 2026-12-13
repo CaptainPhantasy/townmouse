@@ -289,6 +289,20 @@ async function openPage(browser, viewport, userAgent, { lateFontMs = 0 } = {}) {
       assert.deepStrictEqual(tab, [`${ESC}[Z`], 'Shift+Tab');
     });
 
+    await check('phone: a held modifier applies to an arrow or Tab from a real keyboard, and that key uses it up', async () => {
+      await tapKey(phone, 'alt');
+      const word = await sentAfter(phone, () => phone.keyboard.press('ArrowLeft'));
+      assert.deepStrictEqual(word, [`${ESC}[1;3D`], `Alt then the keyboard's Left sent ${JSON.stringify(word)}`);
+      const alt = await phone.evaluate(() => document.querySelector('#inputDeck [data-key="alt"]').getAttribute('aria-pressed'));
+      assert.strictEqual(alt, 'false', 'the arrow should have used Alt up');
+      const plain = await sentAfter(phone, () => phone.keyboard.type('x'));
+      assert.deepStrictEqual(plain, ['x'], 'the letter after it is plain');
+      await sentAfter(phone, () => phone.keyboard.press('Backspace'));
+      await tapKey(phone, 'shift');
+      const back = await sentAfter(phone, () => phone.keyboard.press('Tab'));
+      assert.deepStrictEqual(back, [`${ESC}[Z`], `Shift then the keyboard's Tab sent ${JSON.stringify(back)}`);
+    });
+
     await check('phone: function keys and Ctrl chords are one swipe and one tap away', async () => {
       const f5 = await sentAfter(phone, () => tapKey(phone, 'f5'));
       assert.deepStrictEqual(f5, [`${ESC}[15~`]);
@@ -309,6 +323,26 @@ async function openPage(browser, viewport, userAgent, { lateFontMs = 0 } = {}) {
       assert(pasted.join('').includes('echo deck-$((40+2))'), `paste sent ${JSON.stringify(pasted)}`);
       await phone.keyboard.press('Enter');
       await phone.waitForFunction(() => /^deck-42\s*$/m.test(window.__terminalOne.text()), { timeout: 8000 });
+    });
+
+    await check('phone: the browser\'s own Paste is not typing, so a held Ctrl leaves it alone', async () => {
+      // cat takes its input raw, so a pasted character arrives as itself.
+      await phone.keyboard.type('cat');
+      await phone.keyboard.press('Enter');
+      await wait(500);
+      await tapKey(phone, 'ctrl');
+      const pasted = await sentAfter(phone, () => phone.evaluate(() => {
+        const data = new DataTransfer();
+        data.setData('text/plain', 'c');
+        document.querySelector('#terminal .xterm-helper-textarea')
+          .dispatchEvent(new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true }));
+      }));
+      assert.deepStrictEqual(pasted, ['c'], `a pasted "c" was sent as ${JSON.stringify(pasted)}`);
+      const ctrl = await phone.evaluate(() => document.querySelector('#inputDeck [data-key="ctrl"]').getAttribute('aria-pressed'));
+      assert.strictEqual(ctrl, 'true', 'Ctrl is still waiting for a key');
+      const stop = await sentAfter(phone, () => phone.keyboard.type('c'));
+      assert.deepStrictEqual(stop, ['\x03'], 'the typed c is Ctrl+C, and it ends cat');
+      await wait(300);
     });
 
     await check('phone: Copy shows the terminal text and copies it', async () => {
@@ -584,6 +618,78 @@ async function openPage(browser, viewport, userAgent, { lateFontMs = 0 } = {}) {
       const word = await postedAfter(() => paneTap('right'));
       assert.strictEqual(word, `${ESC}[1;3C`);
     });
+    await check('panes, phone: the browser\'s own Paste is left alone by a held Ctrl', async () => {
+      // A clean line, then cat, which takes its input raw.
+      await panes.keyboard.down('Control');
+      await panes.keyboard.press('c');
+      await panes.keyboard.up('Control');
+      await wait(300);
+      await panes.keyboard.type('cat');
+      await panes.keyboard.press('Enter');
+      await wait(600);
+      await paneTap('ctrl');
+      const pasted = await postedAfter(() => panes.evaluate(() => {
+        const data = new DataTransfer();
+        data.setData('text/plain', 'c');
+        document.querySelector('.pane-terminal .xterm-helper-textarea')
+          .dispatchEvent(new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true }));
+      }));
+      assert.strictEqual(pasted, 'c', `a pasted "c" was posted as ${JSON.stringify(pasted)}`);
+      const stop = await postedAfter(() => panes.keyboard.type('c'));
+      assert.strictEqual(stop, '\x03', 'the typed c is Ctrl+C, and it ends cat');
+    });
+
+    // ── Pane workspace, a narrow window on a desktop ─────────────────────────
+    // No touch screen, but narrow enough that the keys show. Here the page
+    // moves the keyboard itself when the panes change, so it must know that
+    // the deck's own editor has it.
+    const narrow = await browser.newPage();
+    await narrow.setViewport({ width: 640, height: 800, deviceScaleFactor: 1 });
+    const narrowPosted = [];
+    narrow.on('request', (request) => {
+      try {
+        if (request.method() !== 'POST' || !/\/panes\/[^/]+\/input$/.test(new URL(request.url()).pathname)) return;
+        narrowPosted.push(JSON.parse(request.postData()).data);
+      } catch (_) { /* not ours */ }
+    });
+    await narrow.goto(BASE + '/panes.html', { waitUntil: 'domcontentloaded' });
+    await narrow.waitForFunction('window.__panes && window.__panes.state()', { timeout: 20000 });
+    await narrow.waitForFunction('document.querySelector(".pane-terminal .xterm-helper-textarea") && window.__panes.dimensions()', { timeout: 20000 });
+    await wait(600);
+
+    await check('panes, narrow desktop window: a pane added from elsewhere leaves the key editor its keyboard', async () => {
+      const before = await narrow.evaluate(() => {
+        const deck = document.querySelector('#pane-deck');
+        return {
+          touch: navigator.maxTouchPoints,
+          deck: Boolean(deck && !deck.hidden && getComputedStyle(deck).display !== 'none'),
+          panes: document.querySelectorAll('.pane').length
+        };
+      });
+      assert.strictEqual(before.touch, 0, 'this page is meant to have no touch screen');
+      assert(before.deck, 'the keys should show in a narrow window');
+      await narrow.evaluate(() => document.querySelector('#pane-deck [data-key="editkeys"]').click());
+      await narrow.waitForFunction(() => document.activeElement === document.querySelector('.input-deck-overlay textarea'), { timeout: 3000 });
+      // Someone else adds a pane: here, the phone page of the same workspace.
+      await panes.evaluate(() => document.getElementById('menu-add-terminal').click());
+      await narrow.evaluate(() => window.__panes.refresh());
+      await narrow.waitForFunction((count) => document.querySelectorAll('.pane').length > count, { timeout: 20000 }, before.panes);
+      await wait(700);
+      const where = await narrow.evaluate(() => {
+        const active = document.activeElement;
+        if (active === document.querySelector('.input-deck-overlay textarea')) return 'the key editor';
+        return active ? `${active.tagName.toLowerCase()}.${active.className}` : 'nothing';
+      });
+      assert.strictEqual(where, 'the key editor', `the keyboard went to ${where}`);
+      narrowPosted.length = 0;
+      await narrow.keyboard.type('zz');
+      await wait(300);
+      const field = await narrow.evaluate(() => document.querySelector('.input-deck-overlay textarea').value);
+      assert(field.endsWith('zz'), `the editor holds ${JSON.stringify(field)}`);
+      assert.strictEqual(narrowPosted.join(''), '', 'nothing typed in the editor may reach a shell');
+      await narrow.evaluate(() => [...document.querySelectorAll('.input-deck-overlay button')].find((button) => button.textContent === 'Close').click());
+    });
+    await narrow.close();
     await panes.close();
 
     // ── Desktop ──────────────────────────────────────────────────────────────

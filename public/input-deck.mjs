@@ -98,6 +98,96 @@ export function applyModifiers(text, mods = {}) {
   return out;
 }
 
+const CURSOR_NAME = Object.fromEntries(Object.entries(CURSOR_FINAL).map(([name, final]) => [final, name]));
+const FN_NAME = Object.fromEntries(Object.entries(FN_FINAL).map(([name, final]) => [final, name]));
+const TILDE_NAME = Object.fromEntries(Object.entries(TILDE_CODE).map(([name, code]) => [String(code), name]));
+const SINGLE_NAME = { '\t': 'tab', '\r': 'enter', '\x7f': 'backspace', [ESC]: 'esc' };
+const NO_MODS = Object.freeze({ ctrl: false, alt: false, shift: false });
+
+/** The modifiers in an xterm modifier parameter (2 to 8), or null. */
+function modsFromParam(text) {
+  const param = Number(text);
+  if (!Number.isInteger(param) || param < 2 || param > 8) return null;
+  const bits = param - 1;
+  return { ctrl: Boolean(bits & 4), alt: Boolean(bits & 2), shift: Boolean(bits & 1) };
+}
+
+/**
+ * The key behind bytes a keyboard sent: its name and the modifiers already in
+ * them, or null when the bytes are not exactly one key. A hardware keyboard's
+ * arrow reaches a terminal as an escape sequence, not as a character, so this
+ * is how a held modifier finds it. Only whole, known sequences count: a paste,
+ * a dictated phrase and the terminal's own reports are not keys. A modified
+ * F1 to F4 is left alone on purpose: Ctrl+F3 and a cursor position report are
+ * the same bytes.
+ * @returns {{name:string, mods:{ctrl:boolean, alt:boolean, shift:boolean}}|null}
+ */
+export function decodeKey(data) {
+  if (typeof data !== 'string' || !data) return null;
+  if (data in SINGLE_NAME) return { name: SINGLE_NAME[data], mods: { ...NO_MODS } };
+  if (data === `${CSI}Z`) return { name: 'tab', mods: { ...NO_MODS, shift: true } };
+  let match = /^\x1b[[O]([A-DHF])$/.exec(data);
+  if (match) return { name: CURSOR_NAME[match[1]], mods: { ...NO_MODS } };
+  match = /^\x1bO([P-S])$/.exec(data);
+  if (match) return { name: FN_NAME[match[1]], mods: { ...NO_MODS } };
+  match = /^\x1b\[1;(\d)([A-DHF])$/.exec(data);
+  if (match) {
+    const mods = modsFromParam(match[1]);
+    return mods ? { name: CURSOR_NAME[match[2]], mods } : null;
+  }
+  match = /^\x1b\[(\d{1,2})(?:;(\d))?~$/.exec(data);
+  if (match && match[1] in TILDE_NAME) {
+    const mods = match[2] === undefined ? { ...NO_MODS } : modsFromParam(match[2]);
+    return mods ? { name: TILDE_NAME[match[1]], mods } : null;
+  }
+  return null;
+}
+
+/**
+ * What held modifiers make of input that came from a keyboard. One typed
+ * character is changed by applyModifiers. A key (an arrow, Tab, Backspace,
+ * Home, F5 and so on) is encoded again with the held modifiers added to its
+ * own, exactly as the same key on the deck would be. Anything else passes
+ * untouched and uses nothing: `used` says whether a key took the modifiers,
+ * so a one-shot modifier is spent by that key and not by a later one.
+ * @returns {{data:string, used:boolean}}
+ */
+export function modifyTyped(data, mods = {}, modes = {}) {
+  if (typeof data !== 'string' || !data) return { data, used: false };
+  const key = decodeKey(data);
+  if (key) {
+    const merged = {
+      ctrl: Boolean(key.mods.ctrl || mods.ctrl),
+      alt: Boolean(key.mods.alt || mods.alt),
+      shift: Boolean(key.mods.shift || mods.shift)
+    };
+    return { data: encodeKey(key.name, merged, modes) || data, used: true };
+  }
+  if (Array.from(data).length === 1) return { data: applyModifiers(data, mods), used: true };
+  return { data, used: false };
+}
+
+// A paste made with the browser's own Paste (its menu, or Cmd/Ctrl+V) reaches
+// the terminal's input like typing, but it is not typing: held modifiers leave
+// it alone, whatever its length. A host calls watchPaste on each terminal's
+// element. The event is "in flight" only while the browser is delivering it,
+// which is exactly when the terminal hands the pasted text on.
+let pasteInFlight = null;
+const pasting = () => Boolean(pasteInFlight && pasteInFlight.eventPhase !== 0);
+
+/**
+ * Tell the deck when a terminal is being pasted into by the browser itself.
+ * @param {Element} element  the terminal's element
+ * @returns {() => void} stops watching
+ */
+export function watchPaste(element) {
+  if (!element || typeof element.addEventListener !== 'function') return () => {};
+  const note = (event) => { pasteInFlight = event; };
+  // Capture: this must run before the terminal's own paste handler.
+  element.addEventListener('paste', note, true);
+  return () => element.removeEventListener('paste', note, true);
+}
+
 /**
  * Text a person wrote for a custom key, turned into bytes.
  * Understands ^C (caret notation), \e, \n (Enter), \t, \\ and \xNN.
@@ -971,10 +1061,10 @@ export function createInputDeck(host) {
      * Call this on the terminal's own input before it is sent to the shell.
      */
     transformTyped(data) {
-      if (emitting || !modifiers.any() || typeof data !== 'string' || !data) return data;
-      const out = applyModifiers(data, modifiers.active());
-      if (Array.from(data).length === 1) modifiers.consume();
-      return out;
+      if (emitting || pasting() || !modifiers.any() || typeof data !== 'string' || !data) return data;
+      const typed = modifyTyped(data, modifiers.active(), typeof host.modes === 'function' ? host.modes() || {} : {});
+      if (typed.used) modifiers.consume();
+      return typed.data;
     },
     /** Press a key by id, as a tap would. For tests and for host shortcuts. */
     press(id) { const key = keyFor(id); if (key) press(key); },

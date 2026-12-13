@@ -5,7 +5,7 @@ import { chunkInput } from '/input-chunks.mjs';
 import { decodeClipboardText } from '/clipboard-text.mjs';
 import { currentVersion, loadAppVersion } from '/features/app-version.mjs';
 import { createViewedWatch, createPictureLoop } from '/browser-picture.mjs';
-import { createInputDeck, trackViewport } from '/input-deck.mjs';
+import { createInputDeck, trackViewport, watchPaste } from '/input-deck.mjs';
 
 const API_ROOT = '/api/panes';
 const STATE_POLL_MS = 1200;
@@ -1129,12 +1129,15 @@ function overlayOpen() {
     || !els.pageDialog.hidden
     || !els.browserControl.hidden
     || !els.contextMenu.hidden
-    || !els.browserContextMenu.hidden;
+    || !els.browserContextMenu.hidden
+    // The on-screen keys' own sheets: the paste field, the copy view and the
+    // key editor (input-deck.mjs).
+    || Boolean(document.querySelector('.input-deck-overlay'));
 }
 
 // Where the keyboard may stay when the panes are rebuilt.
 function keepsKeyboard(element) {
-  return Boolean(element && element.closest('.pane, dialog, .reader-view, .page-dialog, .context-menu'));
+  return Boolean(element && element.closest('.pane, dialog, .reader-view, .page-dialog, .context-menu, .input-deck-overlay'));
 }
 
 function settleKeyboard(previously, tab) {
@@ -1712,6 +1715,9 @@ function mountTerminal(record) {
     try { navigator.clipboard?.writeText(term.getSelection()); } catch (_) { /* clipboard denied */ }
     return false;
   });
+  // The browser's own Paste is not typing: the deck leaves it alone. The
+  // listener lives and dies with this terminal's element.
+  watchPaste(term.element);
   term.onData((data) => {
     // Ctrl, Alt and Shift held on the on-screen keys apply to what is typed.
     if (!record.disposed && data) sendTerminalInput(record, paneDeck ? paneDeck.transformTyped(data) : data);

@@ -4,7 +4,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   encodeKey, applyModifiers, controlCode, modifierParam, parseKeyText, parseCustomKeys,
-  createModifierState, MOD_OFF, MOD_ARMED, MOD_LOCKED, layoutFor, KEYS, PRIMARY, GROUPS, CLOSED_ROW
+  createModifierState, MOD_OFF, MOD_ARMED, MOD_LOCKED, layoutFor, KEYS, PRIMARY, GROUPS, CLOSED_ROW,
+  decodeKey, modifyTyped
 } from '../public/input-deck.mjs';
 
 const ESC = '\x1b';
@@ -79,6 +80,76 @@ test('modifiers change one typed character and never a paste or a dictated phras
   assert.equal(applyModifiers('q', {}), 'q');
   // One character that is two UTF-16 units is still one character.
   assert.equal(applyModifiers('\u{1F600}', { alt: true }), `${ESC}\u{1F600}`);
+});
+
+test('bytes from a keyboard are read back as the key they were', () => {
+  assert.deepEqual(decodeKey(`${ESC}[D`), { name: 'left', mods: { ctrl: false, alt: false, shift: false } });
+  // Programs such as vim switch the arrows to their other form; same key.
+  assert.equal(decodeKey(`${ESC}OA`).name, 'up');
+  assert.equal(decodeKey(`${ESC}[H`).name, 'home');
+  assert.equal(decodeKey(`${ESC}OF`).name, 'end');
+  assert.equal(decodeKey(`${ESC}OP`).name, 'f1');
+  assert.equal(decodeKey(`${ESC}[15~`).name, 'f5');
+  assert.equal(decodeKey(`${ESC}[3~`).name, 'del');
+  assert.equal(decodeKey('\t').name, 'tab');
+  assert.equal(decodeKey('\r').name, 'enter');
+  assert.equal(decodeKey('\x7f').name, 'backspace');
+  assert.equal(decodeKey(ESC).name, 'esc');
+  // A key the keyboard already modified keeps what it had.
+  assert.deepEqual(decodeKey(`${ESC}[1;2D`), { name: 'left', mods: { ctrl: false, alt: false, shift: true } });
+  assert.deepEqual(decodeKey(`${ESC}[5;5~`), { name: 'pgup', mods: { ctrl: true, alt: false, shift: false } });
+  assert.deepEqual(decodeKey(`${ESC}[Z`), { name: 'tab', mods: { ctrl: false, alt: false, shift: true } });
+  // Every key the deck can encode reads back as itself, plain and modified
+  // (a modified F1 to F4 is left out on purpose, see below).
+  for (const name of ['up', 'down', 'left', 'right', 'home', 'end', 'pgup', 'pgdn', 'ins', 'del', 'f5', 'f12']) {
+    assert.equal(decodeKey(encodeKey(name)).name, name, name);
+    const modified = decodeKey(encodeKey(name, { ctrl: true, shift: true }));
+    assert.deepEqual(modified, { name, mods: { ctrl: true, alt: false, shift: true } }, name);
+  }
+});
+
+test('what is not one key is never read as one', () => {
+  for (const notAKey of [
+    'c', ' ', 'git status', '',
+    `${ESC}[200~c${ESC}[201~`, // a bracketed paste
+    `${ESC}[200~`, `${ESC}[201~`,
+    `${ESC}[I`, `${ESC}[O`, // focus in and out
+    `${ESC}[12;40R`, // where the cursor is
+    `${ESC}[1;5R`, // also where the cursor is; the same bytes as Ctrl+F3, so not decoded
+    `${ESC}[?1;2c`, // what kind of terminal this is
+    `${ESC}[<0;10;5M`, // a mouse report
+    `${ESC}[D${ESC}[D`, // two keys at once: a paste, not a key
+    `${ESC}[99~`, `${ESC}[1;9D`, `${ESC}[1;1D`
+  ]) {
+    assert.equal(decodeKey(notAKey), null, JSON.stringify(notAKey));
+  }
+  assert.equal(decodeKey(null), null);
+});
+
+test('held modifiers apply to an arrow, Tab or Backspace from the keyboard, and are used by it', () => {
+  // Alt then the keyboard's Left: one word back, and Alt is spent.
+  assert.deepEqual(modifyTyped(`${ESC}[D`, { alt: true }), { data: `${ESC}[1;3D`, used: true });
+  assert.deepEqual(modifyTyped(`${ESC}OD`, { alt: true }, { applicationCursor: true }), { data: `${ESC}[1;3D`, used: true });
+  assert.deepEqual(modifyTyped(`${ESC}[C`, { ctrl: true, shift: true }), { data: `${ESC}[1;6C`, used: true });
+  // Shift then the keyboard's Tab is Shift+Tab, not a plain Tab.
+  assert.deepEqual(modifyTyped('\t', { shift: true }), { data: `${ESC}[Z`, used: true });
+  assert.deepEqual(modifyTyped('\x7f', { ctrl: true }), { data: '\x08', used: true });
+  assert.deepEqual(modifyTyped('\x7f', { alt: true }), { data: `${ESC}\x7f`, used: true });
+  assert.deepEqual(modifyTyped('\r', { alt: true }), { data: `${ESC}\r`, used: true });
+  assert.deepEqual(modifyTyped(`${ESC}[15~`, { shift: true }), { data: `${ESC}[15;2~`, used: true });
+  assert.deepEqual(modifyTyped(`${ESC}OP`, { ctrl: true }), { data: `${ESC}[1;5P`, used: true });
+  // A key the keyboard already modified gains the held modifier as well.
+  assert.deepEqual(modifyTyped(`${ESC}[1;2D`, { ctrl: true }), { data: `${ESC}[1;6D`, used: true });
+  // One typed character, as before.
+  assert.deepEqual(modifyTyped('c', { ctrl: true }), { data: '\x03', used: true });
+  assert.deepEqual(modifyTyped(' ', { ctrl: true }), { data: '\x00', used: true });
+});
+
+test('a paste, a phrase or the terminal\'s own report passes untouched and uses nothing', () => {
+  for (const data of ['git status', `${ESC}[200~c${ESC}[201~`, `${ESC}[12;40R`, `${ESC}[1;5R`, `${ESC}[I`, `${ESC}[D${ESC}[D`]) {
+    assert.deepEqual(modifyTyped(data, { ctrl: true, alt: true }), { data, used: false }, JSON.stringify(data));
+  }
+  assert.deepEqual(modifyTyped('', { ctrl: true }), { data: '', used: false });
 });
 
 test('a modifier is on for one key, locks on a second tap, and clears on a third', () => {

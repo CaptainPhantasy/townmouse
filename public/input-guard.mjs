@@ -23,6 +23,14 @@
  *  - The rolling buffer is capped (default 256 chars) and entries expire after
  *    `bufferDedupeMs` (default 3000ms) so legitimate paste/type of previously
  *    sent text is not suppressed after a few seconds.
+ *
+ * `send(data, info)` is told what it is being handed:
+ *  - `info.source`: 'keyboard', 'paste', 'composition' or 'unknown' as the
+ *    caller of onData() named it, or 'direct' for send().
+ *  - `info.whole`: true when `data` is all of what arrived. False when it is
+ *    only the new end of a longer update, the part not already sent ("cats"
+ *    after "cat" is sent as "s"). Such a piece is the end of a phrase, however
+ *    short: it must never be mistaken for one typed key.
  */
 export class InputGuard {
   constructor({ send, identicalDedupeMs = 500, bufferSize = 256, bufferDedupeMs = 3000 }) {
@@ -49,7 +57,7 @@ export class InputGuard {
 
     // Non-printable (control sequences, Enter, arrows, etc.) → send + reset.
     if (!printable) {
-      this._sendRaw(data);
+      this._sendRaw(data, { source });
       this._resetBuffer();
       return;
     }
@@ -57,7 +65,7 @@ export class InputGuard {
     // A real keyboard/paste event supplies new text, even if it looks like a
     // previous phrase or a cumulative partial. Do not compare it with history.
     if (source === 'keyboard' || source === 'paste') {
-      this.send(data);
+      this.send(data, { source });
       return;
     }
 
@@ -74,7 +82,7 @@ export class InputGuard {
     // Single character → always send immediately, APPEND to buffer (do NOT
     // reset — this is the v1 bug fix).
     if (data.length === 1) {
-      this._sendRaw(data);
+      this._sendRaw(data, { source });
       this._appendBuffer(data);
       this._bufferTime = now;
       return;
@@ -101,7 +109,7 @@ export class InputGuard {
     // partial extension: "hello" → "hello world").
     if (bufferFresh && data.startsWith(this._sentBuffer)) {
       const delta = data.slice(this._sentBuffer.length);
-      this._sendRaw(delta);
+      this._sendRaw(delta, { source, whole: false });
       this._sentBuffer = data.slice(-this._bufferSize);
       this._bufferTime = now;
       return;
@@ -115,7 +123,7 @@ export class InputGuard {
       if (overlap > 0) {
         const delta = data.slice(overlap);
         if (delta.length === 0) return; // fully overlapped → already sent
-        this._sendRaw(delta);
+        this._sendRaw(delta, { source, whole: false });
         this._appendBuffer(delta);
         this._bufferTime = now;
         return;
@@ -123,15 +131,15 @@ export class InputGuard {
     }
 
     // Case 4: No overlap with recent history → send full data.
-    this._sendRaw(data);
+    this._sendRaw(data, { source });
     this._appendBuffer(data);
     this._bufferTime = now;
   }
 
   /** Raw send for deliberate key-bar input (Enter, arrows, etc.). Resets the
    *  buffer so the next dictation starts clean. */
-  send(data) {
-    this._sendRaw(data);
+  send(data, info) {
+    this._sendRaw(data, info);
     this._resetBuffer();
   }
 
@@ -165,8 +173,8 @@ export class InputGuard {
     return 0;
   }
 
-  _sendRaw(data) {
-    if (data) this._send(data);
+  _sendRaw(data, { source = 'direct', whole = true } = {}) {
+    if (data) this._send(data, { source, whole });
   }
 }
 

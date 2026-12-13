@@ -306,6 +306,32 @@ async function run() {
     assert.strictEqual(sent.join(''), 'hello\u007fhello');
   });
 
+  await test('each send says where the text came from and whether it is all of what arrived', () => {
+    const seen = [];
+    const g = new InputGuard({ send: (data, info) => seen.push([data, info.source, info.whole]) });
+    g.onData('c', { source: 'keyboard' });
+    g.onData('cat', { source: 'composition' });
+    g.onData('cats', { source: 'composition' });
+    g.onData('\r', { source: 'keyboard' });
+    g.send('x');
+    assert.deepStrictEqual(seen, [
+      ['c', 'keyboard', true],
+      ['cat', 'composition', true],
+      ['s', 'composition', false],
+      ['\r', 'keyboard', true],
+      ['x', 'direct', true],
+    ]);
+  });
+
+  await test('the new end of a revised phrase is marked as a piece; a character on its own is not', () => {
+    const seen = [];
+    const g = new InputGuard({ send: (data, info) => seen.push([data, info.whole]) });
+    g.onData('hello world');
+    g.onData('world peace');
+    g.onData('!');
+    assert.deepStrictEqual(seen, [['hello world', true], [' peace', false], ['!', true]]);
+  });
+
   console.log('\nAll input-guard tests passed!');
 }
 

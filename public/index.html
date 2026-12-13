@@ -1050,9 +1050,11 @@ import { createInputDeck, trackViewport, watchPaste } from './input-deck.mjs';
    }
   }
   // Ctrl, Alt and Shift held on the deck apply to what the keyboard types
-  // next, exactly as they would on a real keyboard.
+  // next, exactly as they would on a real keyboard. They apply to what arrived
+  // whole. The new end of a dictated phrase that the guard cut from a longer
+  // update ("cats" after "cat" is sent as "s") is not a key.
   const guard = new InputGuard({
-   send: (data) => sendInput(deck ? deck.transformTyped(data) : data),
+   send: (data, info) => sendInput(deck && info.whole ? deck.transformTyped(data) : data),
    identicalDedupeMs: 500
   });
   // Expose the sender to the on-screen key bar (outside this closure).

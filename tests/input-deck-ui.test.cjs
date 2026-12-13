@@ -345,6 +345,28 @@ async function openPage(browser, viewport, userAgent, { lateFontMs = 0 } = {}) {
       await wait(300);
     });
 
+    await check('phone: a dictated phrase that grows is never read as a key, not even its last letter', async () => {
+      // Dictation and some keyboards send what was said so far, again and
+      // again: "cat", then "cats". Only the new end goes to the shell, and that
+      // end is part of a phrase: a held Ctrl must not turn the "s" into Ctrl+S.
+      await tapKey(phone, 'ctrl');
+      const said = await sentAfter(phone, () => phone.evaluate(() => {
+        const field = document.querySelector('#terminal .xterm-helper-textarea');
+        const say = (text) => field.dispatchEvent(new InputEvent('input', { inputType: 'insertText', data: text, bubbles: true, cancelable: true }));
+        field.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+        say('cat');
+        say('cats');
+        field.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true }));
+      }));
+      assert.deepStrictEqual(said, ['cat', 's'], `"cat" then "cats" was sent as ${JSON.stringify(said)}`);
+      const ctrl = await phone.evaluate(() => document.querySelector('#inputDeck [data-key="ctrl"]').getAttribute('aria-pressed'));
+      assert.strictEqual(ctrl, 'true', 'Ctrl is still waiting for a key');
+      // A real key takes it: Ctrl+U, which also clears the line.
+      const cleared = await sentAfter(phone, () => phone.keyboard.type('u'));
+      assert.deepStrictEqual(cleared, ['\x15'], 'the typed u is Ctrl+U');
+      await wait(200);
+    });
+
     await check('phone: Copy shows the terminal text and copies it', async () => {
       await phone.evaluate(() => navigator.clipboard.writeText('nothing yet'));
       await tapKey(phone, 'copy');

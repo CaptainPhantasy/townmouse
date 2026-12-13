@@ -505,7 +505,12 @@ const defaultStorage = {
  * @param {()=>void} host.focus             give the terminal the keyboard
  * @param {()=>void} [host.blur]            take the keyboard away
  * @param {()=>boolean} [host.isFocused]    does the terminal have the keyboard
- * @param {(text:string)=>void} [host.paste] deliver pasted text (defaults to send)
+ * @param {(text:string, target?:any)=>(void|boolean)} [host.paste] deliver pasted text (defaults to
+ *   send); return false when nothing was delivered
+ * @param {()=>any} [host.pasteTarget]      called at the moment the person asks to paste. What it
+ *   returns is handed back to host.paste with the text, which can be much later: the clipboard may
+ *   ask the person first, and the paste sheet stays open as long as they like. A host whose
+ *   terminal can change in that time uses it to refuse a paste meant for another terminal.
  * @param {()=>string} [host.getSelection]  selected terminal text
  * @param {()=>string} [host.getText]       terminal text for the copy view
  * @param {()=>{applicationCursor?:boolean}} [host.modes]
@@ -629,32 +634,42 @@ export function createInputDeck(host) {
   }
 
   // ── Paste ────────────────────────────────────────────────────────────────
-  function deliverPaste(text) {
-    if (!text) return;
+  // The terminal a paste is for is the one in front of the person when they
+  // ask. The text arrives later, and the host is handed its own answer back
+  // so it can tell whether that is still the terminal it would reach.
+  function pasteTarget() {
+    return typeof host.pasteTarget === 'function' ? host.pasteTarget() : undefined;
+  }
+
+  /** @returns {boolean} false when there was nothing to deliver or the host refused it */
+  function deliverPaste(text, target) {
+    if (!text) return false;
     emitting = true;
     try {
-      if (typeof host.paste === 'function') host.paste(text);
-      else host.send(text);
+      if (typeof host.paste === 'function') return host.paste(text, target) !== false;
+      host.send(text);
+      return true;
     } finally { emitting = false; }
   }
 
   async function pasteFromClipboard() {
     const hadKeyboard = terminalFocused();
+    const target = pasteTarget();
     const clipboard = win.navigator.clipboard;
     if (clipboard && typeof clipboard.readText === 'function') {
       try {
         const text = await clipboard.readText();
-        if (text) { deliverPaste(text); if (hadKeyboard) host.focus(); return; }
+        if (text) { if (deliverPaste(text, target) && hadKeyboard) host.focus(); return; }
         notify('The clipboard is empty.');
         return;
       } catch (_) {
         // Denied, or this browser wants its own Paste control: fall through.
       }
     }
-    openPasteField();
+    openPasteField(target);
   }
 
-  function openPasteField() {
+  function openPasteField(target = pasteTarget()) {
     const view = openOverlay('Paste into the terminal');
     const field = doc.createElement('textarea');
     field.className = 'input-deck-field';
@@ -667,16 +682,14 @@ export function createInputDeck(host) {
     const send = overlayButton('Send to terminal', () => {
       const text = field.value;
       closeOverlay();
-      deliverPaste(text);
-      host.focus();
+      if (deliverPaste(text, target) || !text) host.focus();
     }, 'primary');
     field.addEventListener('paste', (event) => {
       const text = event.clipboardData?.getData('text/plain');
       if (!text) return;
       event.preventDefault();
       closeOverlay();
-      deliverPaste(text);
-      host.focus();
+      if (deliverPaste(text, target)) host.focus();
     });
     view.body.append(field);
     view.actions.append(send);

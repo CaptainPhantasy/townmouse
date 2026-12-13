@@ -847,7 +847,20 @@ import { createInputDeck, trackViewport, watchPaste } from './input-deck.mjs';
     focus: () => { try { term?.focus(); } catch (_) { /* no terminal */ } },
     blur: () => { try { term?.blur(); } catch (_) { /* no terminal */ } },
     isFocused: () => Boolean(term && term.textarea && document.activeElement === term.textarea),
-    paste: (text) => { if (term) term.paste(text); else if (sendInputFn) sendInputFn(text); },
+    // Paste is not instant: the clipboard may ask the person first, and the
+    // paste sheet stays open as long as they like. The shell is chosen when
+    // they ask: this connection, to this shell. An agent may show one of its
+    // own shells at any moment, which opens a new connection; a paste asked
+    // for before that is not typed into the shell that replaced it.
+    pasteTarget: () => (viewerState === 'live' && ws ? { socket: ws, session: currentSessionId } : null),
+    paste: (text, chosen) => {
+     if (!chosen || chosen.socket !== ws || chosen.session !== currentSessionId || viewerState !== 'live') {
+      __showToast('The terminal changed before the paste arrived. Nothing was pasted.', 'warn');
+      return false;
+     }
+     if (term) term.paste(text); else if (sendInputFn) sendInputFn(text);
+     return true;
+    },
     getSelection: () => (term && term.hasSelection() ? term.getSelection() : ''),
     getText: terminalText,
     modes: () => ({ applicationCursor: Boolean(term?.modes?.applicationCursorKeysMode) }),

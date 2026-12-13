@@ -690,10 +690,21 @@ const paneDeck = els.deck ? createInputDeck({
     const term = activeTerminalRecord()?.term;
     return Boolean(term && term.textarea && document.activeElement === term.textarea);
   },
-  paste: (text) => {
+  // Paste is not instant: the clipboard may ask the person first, and the
+  // paste sheet stays open as long as they like. The pane is chosen when they
+  // ask. An agent may bring one of its own panes forward at any moment, so if
+  // a different pane is active when the text arrives, nothing is pasted: what
+  // was on the clipboard never lands in a pane the person did not choose.
+  pasteTarget: () => { const record = activeTerminalRecord(); return record ? record.id : null; },
+  paste: (text, chosen) => {
     const record = activeTerminalRecord();
-    if (record && record.term) record.term.paste(text);
-    else if (record) sendTerminalInput(record, text);
+    if (!record || record.id !== chosen) {
+      showNotice('The active pane changed before the paste arrived. Nothing was pasted.', 'error');
+      return false;
+    }
+    if (record.term) record.term.paste(text);
+    else sendTerminalInput(record, text);
+    return true;
   },
   getSelection: () => {
     const term = activeTerminalRecord()?.term;

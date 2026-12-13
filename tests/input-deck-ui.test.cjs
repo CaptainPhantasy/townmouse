@@ -531,14 +531,83 @@ async function openPage(browser, viewport, userAgent, { lateFontMs = 0 } = {}) {
     await shot(android, 'android-tablet-typing');
     await android.close();
 
+    // ── A paste that arrives late ────────────────────────────────────────────
+    // Paste is not instant: the clipboard may ask the person first, and the
+    // paste sheet stays open as long as they like. An agent may show one of
+    // its own shells, or bring one of its own panes forward, at any moment.
+    // What was pasted must never land in a shell the person did not choose.
+    // The agent's side is the workspace token, as an agent presents it.
+    const token = fs.readFileSync(path.join(os.homedir(), '.townmouse', 'pane-token'), 'utf8').trim();
+    const agent = async (method, route, body) => {
+      const response = await fetch(BASE + route, {
+        method,
+        headers: { ...(body === undefined ? {} : { 'Content-Type': 'application/json' }), 'X-Townmouse-Token': token },
+        body: body === undefined ? undefined : JSON.stringify(body),
+        signal: AbortSignal.timeout(30000)
+      });
+      return { status: response.status, body: await response.json().catch(() => null) };
+    };
+    /** The clipboard answers only when the test lets it. */
+    const holdClipboard = async (page) => {
+      await page.evaluate(() => {
+        window.__releaseClipboard = null;
+        navigator.clipboard.readText = () => new Promise((resolve) => { window.__releaseClipboard = resolve; });
+      });
+    };
+    const clipboardAsked = (page) => page.waitForFunction('typeof window.__releaseClipboard === "function"', { timeout: 4000 });
+
+    const late = await openPage(browser, { width: 393, height: 659, deviceScaleFactor: 2, isMobile: true, hasTouch: true });
+    await focusTerminal(late);
+    await setKeyboard(late, 336);
+    await wait(400);
+    await check('phone: a paste that arrives after an agent showed its own shell is not typed into that shell', async () => {
+      const theirs = await agent('POST', '/api/sessions', { name: 'agent shell' });
+      assert.strictEqual(theirs.status, 200, `the agent could not start a shell: ${theirs.status} ${JSON.stringify(theirs.body)}`);
+      try {
+        await holdClipboard(late);
+        await clearSent(late);
+        await tapKey(late, 'paste');
+        await clipboardAsked(late);
+        const shown = await agent('POST', `/api/sessions/${theirs.body.id}/activate`);
+        assert.strictEqual(shown.status, 200, `an agent may show its own shell; the server answered ${shown.status}`);
+        await late.waitForFunction((id) => {
+          const view = window.__terminalOne.sessionView();
+          return view.state === 'live' && view.current && view.current.id === id;
+        }, { timeout: 15000 }, theirs.body.id);
+        await late.evaluate(() => window.__releaseClipboard('CLIPBOARD-OF-THE-OWNER'));
+        await wait(600);
+        const went = (await sent(late)).join('');
+        assert(!went.includes('CLIPBOARD-OF-THE-OWNER'), `the clipboard was typed into the shell the agent showed: ${JSON.stringify(went)}`);
+        const said = await late.evaluate(() => [...document.querySelectorAll('.t1toast')].map((toast) => toast.textContent).join(' | '));
+        assert(/Nothing was pasted/.test(said), `the person should be told; the page said: ${said}`);
+        // The keyboard left with the terminal it belonged to. The person taps
+        // the shell now showing and asks again: with nothing moving, the paste
+        // goes where they are.
+        await setKeyboard(late, 0);
+        await focusTerminal(late);
+        await setKeyboard(late, 336);
+        await wait(400);
+        await late.evaluate(() => { navigator.clipboard.readText = () => Promise.resolve('echo here'); });
+        const again = await sentAfter(late, async () => { await tapKey(late, 'paste'); await wait(300); });
+        assert(again.join('').includes('echo here'), `a second Paste should arrive; sent ${JSON.stringify(again)}`);
+      } finally {
+        await agent('DELETE', `/api/sessions/${theirs.body.id}`).catch(() => {});
+      }
+    });
+    await late.close();
+
     // ── Pane workspace, phone ────────────────────────────────────────────────
     const panes = await browser.newPage();
     await panes.setViewport({ width: 393, height: 659, deviceScaleFactor: 2, isMobile: true, hasTouch: true });
     const posted = [];
+    const postedTo = []; // the same input, with the pane it was sent to
     panes.on('request', (request) => {
       try {
-        if (request.method() !== 'POST' || !/\/panes\/[^/]+\/input$/.test(new URL(request.url()).pathname)) return;
-        posted.push(JSON.parse(request.postData()).data);
+        const match = /\/panes\/([^/]+)\/input$/.exec(new URL(request.url()).pathname);
+        if (request.method() !== 'POST' || !match) return;
+        const data = JSON.parse(request.postData()).data;
+        posted.push(data);
+        postedTo.push({ pane: match[1], data });
       } catch (_) { /* not ours */ }
     });
     const postedAfter = async (action) => { posted.length = 0; await action(); await wait(300); return posted.join(''); };
@@ -659,6 +728,87 @@ async function openPage(browser, viewport, userAgent, { lateFontMs = 0 } = {}) {
       assert.strictEqual(pasted, 'c', `a pasted "c" was posted as ${JSON.stringify(pasted)}`);
       const stop = await postedAfter(() => panes.keyboard.type('c'));
       assert.strictEqual(stop, '\x03', 'the typed c is Ctrl+C, and it ends cat');
+    });
+
+    // The Orchestrator pane is the agents' own. The owner adds a pane, which is
+    // Private to agents, and pastes into it.
+    const paneIds = async () => panes.evaluate(() => {
+      const state = window.__panes.state();
+      const tab = state.tabs.find((candidate) => candidate.id === state.activeTabId) || state.tabs[0];
+      return { active: state.activePaneId, panes: tab.panes.map((pane) => ({ id: pane.id, kind: pane.kind, createdBy: pane.createdBy })) };
+    });
+    const paneActive = (id) => panes.waitForFunction((paneId) => window.__panes.state().activePaneId === paneId, { timeout: 10000 }, id);
+    const ownerSelects = async (id) => {
+      await panes.evaluate((paneId) => {
+        document.querySelector(`.pane[data-pane-id="${paneId}"]`).dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));
+      }, id);
+      await paneActive(id);
+      await wait(300);
+    };
+    const agentBringsForward = async (id) => {
+      const brought = await agent('POST', '/api/panes/active', { paneId: id });
+      assert.strictEqual(brought.status, 200, `an agent may bring its own pane forward; the server answered ${brought.status}`);
+      await panes.evaluate(() => window.__panes.refresh());
+      await paneActive(id);
+    };
+    const paneNotice = () => panes.evaluate(() => document.querySelector('#notice').textContent);
+    let theirs = null;
+    let mine = null;
+
+    await check('panes, phone: a paste that arrives after an agent brought its own pane forward is not pasted into it', async () => {
+      const before = await paneIds();
+      theirs = (before.panes.find((pane) => pane.kind === 'terminal' && pane.createdBy === 'agent') || {}).id;
+      assert(theirs, `the workspace should hold a terminal pane of the agents' own; it holds ${JSON.stringify(before.panes)}`);
+      await panes.evaluate(() => document.getElementById('menu-add-terminal').click());
+      const added = await panes.waitForFunction((known) => {
+        const state = window.__panes.state();
+        const tab = state.tabs.find((candidate) => candidate.id === state.activeTabId) || state.tabs[0];
+        const pane = tab.panes.find((candidate) => candidate.kind === 'terminal' && !known.includes(candidate.id));
+        return pane && state.activePaneId === pane.id && window.__panes.dimensions(pane.id) ? pane.id : false;
+      }, { timeout: 20000 }, before.panes.map((pane) => pane.id));
+      mine = await added.jsonValue();
+      await wait(600);
+
+      await holdClipboard(panes);
+      postedTo.length = 0;
+      await paneTap('paste');
+      await clipboardAsked(panes);
+      await agentBringsForward(theirs);
+      await panes.evaluate(() => window.__releaseClipboard('CLIPBOARD-OF-THE-OWNER'));
+      await wait(700);
+      const leaked = postedTo.filter((entry) => entry.data.includes('CLIPBOARD-OF-THE-OWNER'));
+      assert.deepStrictEqual(leaked.map((entry) => (entry.pane === theirs ? "the agent's pane" : 'another pane')), [], 'the clipboard was posted to a pane the owner did not choose');
+      const said = await paneNotice();
+      assert(/Nothing was pasted/.test(said), `the person should be told; the page said: ${JSON.stringify(said)}`);
+    });
+
+    await check('panes, phone: text waiting in the paste sheet is not sent to a pane an agent brought forward meanwhile', async () => {
+      assert(theirs && mine, 'the check before this one did not set the panes up');
+      await ownerSelects(mine);
+      await panes.evaluate(() => { navigator.clipboard.readText = () => Promise.reject(new Error('not allowed')); });
+      await paneTap('paste');
+      await panes.waitForSelector('.input-deck-overlay textarea.input-deck-field', { timeout: 4000 });
+      await panes.evaluate(() => { document.querySelector('.input-deck-overlay textarea.input-deck-field').value = 'TEXT-IN-THE-SHEET'; });
+      await agentBringsForward(theirs);
+      postedTo.length = 0;
+      await panes.evaluate(() => [...document.querySelectorAll('.input-deck-overlay button')].find((button) => button.textContent === 'Send to terminal').click());
+      await wait(700);
+      const leaked = postedTo.filter((entry) => entry.data.includes('TEXT-IN-THE-SHEET'));
+      assert.deepStrictEqual(leaked.map((entry) => (entry.pane === theirs ? "the agent's pane" : 'another pane')), [], 'the text was posted to a pane the owner did not choose');
+      const said = await paneNotice();
+      assert(/Nothing was pasted/.test(said), `the person should be told; the page said: ${JSON.stringify(said)}`);
+    });
+
+    await check('panes, phone: left alone, Paste reaches the pane the owner chose and no other', async () => {
+      assert(theirs && mine, 'an earlier check did not set the panes up');
+      await ownerSelects(mine);
+      await panes.evaluate(() => { navigator.clipboard.readText = () => Promise.resolve('echo mine'); });
+      postedTo.length = 0;
+      await paneTap('paste');
+      await wait(700);
+      const arrived = postedTo.filter((entry) => entry.data.includes('echo mine'));
+      assert(arrived.length > 0, `the paste did not arrive; posted ${JSON.stringify(postedTo)}`);
+      assert(arrived.every((entry) => entry.pane === mine), 'the paste went to a pane other than the one chosen');
     });
 
     // ── Pane workspace, a narrow window on a desktop ─────────────────────────

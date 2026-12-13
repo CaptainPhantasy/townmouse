@@ -17,6 +17,7 @@ Townmouse is version 0.6.0 and is licensed AGPL-3.0-only. The 1.0.x entries belo
 - **Keys of your own.** Add a label and what it sends (`^C`, `\n`, `\e`, `\t`, `\xNN`, or plain text); they lead the strip.
 - **With the keyboard away**, a row of Enter, Space, Backspace, y, n and q answers prompts and drives full-screen programs without raising the keyboard.
 - A tap on an on-screen key never takes the keyboard away from the terminal.
+- **Paste goes to the terminal you were looking at when you asked, or nowhere.** The clipboard can take a moment to answer, and the paste sheet stays open as long as you like. If an agent shows one of its own shells, or brings one of its own panes forward, in that time, nothing is pasted and the page says so. What was on your clipboard is never typed into a shell you did not choose.
 - In a narrow desktop window, the pane workspace leaves the keyboard with the keys' own sheets (the key editor, the paste field) when a pane is added or removed elsewhere.
 
 ### Removed

@@ -41,7 +41,7 @@ Townmouse is the **application**. **TerminalOne is the embedded terminal engine*
 - The terminal is the anchor surface; the browser is a peer surface, not an embed.
 - The browser workspace, agent browser, view/control grants and workspace interface are Townmouse's.
 - Product chrome carries no engine branding; the app is Townmouse through the whole chrome.
-- Three deliberate layouts — desktop sidebar, tablet rail, phone bottom navigation — with the behaviours described in `TOWNMOUSE.md` (single task surface on phone, collapsing key bar, idle chrome wake after seven seconds).
+- Three deliberate layouts — desktop sidebar, tablet rail, phone bottom navigation — with the behaviours described in `TOWNMOUSE.md` (single task surface on phone, on-screen keys for touch screens, the terminal and its keys filling the visible screen while typing).
 
 ### Explicit exclusions
 
@@ -75,8 +75,8 @@ Owner requirements quoted from `TOWNMOUSE.md`; the check column names what would
 | R1 | A terminal and browser share one workspace on one host | Launch and use both surfaces in one session | not run this entry |
 | R2 | Pane workspace (`/panes.html`) holds up to four live panes per tab, driven through `TOWNMOUSE_API` / `scripts/panes` | `npm run test:panes` | not run this entry |
 | R3 | Three layouts render as described (desktop sidebar, tablet rail, phone bottom nav) | `npm test` (`tests/responsive-test.js`, `tests/commercial-layout.mjs`) | not run this entry |
-| R4 | Phone: one task surface at a time; key bar collapses to one row and expands with the chevron | `tests/phone-chrome` captures + manual check | not run this entry |
-| R5 | Phone: after seven seconds without a touch, content takes the whole frame while bottom navigation stays; next touch wakes chrome | `tests/idle-wake.test.cjs` | not run this entry |
+| R4 | Phone: one task surface at a time; on-screen keys are ten across with a strip of further keys (changed 2026-12-12) | `tests/input-deck-ui.test.cjs`, `tests/input-deck.test.mjs` | not run this entry |
+| R5 | Phone: nothing rearranges on a timer; with the keyboard up the terminal and its keys fill the visible screen, and the keyboard key brings the page back (replaced the seven-second collapse 2026-12-12) | `tests/input-deck-ui.test.cjs` | not run this entry |
 | R6 | Session pill opens Sessions sheet with switching and New session; Tools is a grouped surface; Close terminal uses an in-design confirmation | `tests/workspace-journeys.cjs` | not run this entry |
 | R7 | No engine branding anywhere in chrome | Visual inspection of shipped UI | not run this entry |
 | R8 | Both mascot portraits shown uncropped (full figure = sidebar brand art, browser empty state, README; bust = SVG icon for favicon/PWA) | Inspect `public/brand/`, `public/icon-*.png`, README | not run this entry |

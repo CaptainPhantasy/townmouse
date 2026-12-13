@@ -2,8 +2,31 @@
 
 All notable changes to Townmouse and the TerminalOne engine it embeds.
 
-Townmouse is version 0.5.0 and is licensed AGPL-3.0-only. The 1.0.x entries below are the engine's inherited release history; the version numbers and dates stay exactly where history put them.
+Townmouse is version 0.6.0 and is licensed AGPL-3.0-only. The 1.0.x entries below are the engine's inherited release history; the version numbers and dates stay exactly where history put them.
 
+
+## [0.6.0] — 2026-12-12
+
+### On-screen keys and a keyboard that no longer covers the terminal
+
+- **The phone keyboard no longer hides the terminal.** The page is pinned to the part of the screen you can see, including when iOS slides it up or down, so the line you are typing on and the keys above the keyboard are always in view. While you type on a short screen, the header, session row, footer and bottom navigation give their room to the terminal; the keyboard key puts the keyboard away and brings them back.
+- **One set of on-screen keys for every touch screen** (`public/input-deck.mjs`), shared by the terminal page and the pane workspace, and decided by the screen rather than the browser's name, so Android tablets and phones get them as well as iPhone and iPad. Row one: Esc, Tab, Ctrl, Alt and the arrows; a phone is ten keys across, a tablet takes as many more as fit.
+- **Ctrl, Alt and Shift are real modifiers.** One tap holds for the next key, two taps lock. They apply to what you type on the keyboard as well as to the on-screen keys, and they combine (Alt+Left, Shift+Tab, Ctrl+Shift+arrow). Before this, Ctrl applied only to the bar's own buttons.
+- **A strip of further keys**, swiped sideways: paste, copy, Home, End, PgUp, PgDn, Ins, Del, twenty Ctrl chords, F1 to F12, and the symbols a phone keyboard buries.
+- **Paste and copy.** Paste reads the clipboard, with a text field as the fallback when the browser will not hand it over. Copy takes the selection, or opens the terminal's text full screen for the device's own selection handles, with Copy all.
+- **Keys of your own.** Add a label and what it sends (`^C`, `\n`, `\e`, `\t`, `\xNN`, or plain text); they lead the strip.
+- **With the keyboard away**, a row of Enter, Space, Backspace, y, n and q answers prompts and drives full-screen programs without raising the keyboard.
+- A tap on an on-screen key never takes the keyboard away from the terminal.
+
+### Removed
+
+- **The seven-second chrome collapse on phones.** A terminal that changes size on a timer redraws the program running in it and moves text out from under a finger. Nothing rearranges itself on a timer now.
+- The key-bar settings panel (`keybar-config`) and the two separate iPhone and iPad key bars; the shared keys replace them. The originals are kept in the project's dated quarantine folder, not deleted.
+
+### Known limits
+
+- Ten keys across a phone are 33px wide (31px on a 375px phone), the width of the system keyboard's own keys, and 44px tall.
+- Proven in headless Chrome with a simulated keyboard; not yet proven on a physical iPhone, iPad or Android device.
 
 ## [0.5.0] — 2026-12-12
 

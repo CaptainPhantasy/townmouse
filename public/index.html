@@ -140,62 +140,7 @@
   }
   #terminal { width: 100%; height: 100%; }
 
-  /* ── On-screen key bar (iPhone / iPad only). Hidden on desktop. ── */
-  .keybar {
-   flex: 0 0 auto;
-   display: none;
-   gap: 6px;
-   align-items: center;
-   padding: 6px 8px calc(6px + env(safe-area-inset-bottom));
-   background: var(--ui-elevated);
-   border-top: 1px solid var(--ui-border);
-   overflow-x: auto;
-   -webkit-overflow-scrolling: touch;
-   scrollbar-width: none;
-  }
-  .keybar::-webkit-scrollbar { display: none; }
-  body[data-device="iphone"] .keybar.iphone,
-  body[data-device="ipad"] .keybar.ipad { display: flex; }
-  .keybar .kb-group {
-   display: flex;
-   gap: 4px;
-   padding-right: 6px;
-   border-right: 1px solid var(--ui-border);
-  }
-  .keybar .kb-group:last-child { border-right: none; padding-right: 0; }
-  .keybar .kb-key {
-   flex: 0 0 auto;
-   min-width: 44px;
-   min-height: 44px;
-   display: inline-flex;
-   align-items: center;
-   justify-content: center;
-   background: var(--ui-bg);
-   border: 1px solid var(--ui-border);
-   border-radius: 6px;
-   color: var(--ui-fg);
-   font-family: inherit;
-   font-size: 13px;
-   padding: 0 8px;
-   /* Big touch target with no tap highlight. */
-   -webkit-tap-highlight-color: transparent;
-   touch-action: manipulation;
-   user-select: none;
-   -webkit-user-select: none;
-   transition-property: background-color, border-color, color, transform;
-   transition-duration: 0.08s;
-   transition-timing-function: ease;
-  }
-  body[data-device="ipad"] .keybar .kb-key { min-width: 44px; min-height: 44px; font-size: 14px; }
-  .keybar .kb-key:active { background: var(--ui-accent); color: #000; border-color: var(--ui-accent); transform: scale(0.96); }
-  .keybar .kb-key.toggle.active {
-   background: var(--ui-accent);
-   color: #000;
-   border-color: var(--ui-accent);
-  }
-  .keybar .kb-arrows { display: flex; flex-direction: column; gap: 6px; align-items: center; }
-  .keybar .kb-arrows .kb-row { display: flex; gap: 6px; }
-  .keybar .kb-spacer { flex: 0 1 6px; }
+  /* The on-screen keys are the input deck: public/input-deck.css. */
 
   .terminal-footer {
    flex: 0 0 auto;
@@ -243,8 +188,7 @@
   body[data-theme="matrix"] { background: transparent; }
   body[data-theme="matrix"] #fxCanvas { display: block; }
   body[data-theme="matrix"] .terminal-header,
-  body[data-theme="matrix"] .terminal-footer,
-  body[data-theme="matrix"] .keybar { background: var(--ui-elevated); }
+  body[data-theme="matrix"] .terminal-footer { background: var(--ui-elevated); }
 
   /* ── Settings modal ── */
   #settingsModal {
@@ -374,26 +318,22 @@
  input, select { font: inherit; }
  .terminal-footer { gap: 12px; flex-wrap: wrap; line-height: 1.5; }
  .t1toolbar { gap: 8px; padding: 8px 16px; }
- .keybar { flex-wrap: wrap; gap: 6px; overflow: visible; }
- .keybar .kb-group { flex-wrap: wrap; gap: 4px; border: 0; padding: 0; }
  .terminal-actions { margin-left: auto; }
  .terminal-header .t1-chrome-fab { margin: 0; }
  .settings-panel { max-height: calc(100dvh - 24px); overflow-y: auto; }
- .t1keybar-cfg label:focus-within { outline: 2px solid var(--ui-accent); outline-offset: 2px; }
  @media (max-height: 500px) and (min-width: 600px) {
   .settings-panel { max-width: 700px; display: grid; grid-template-columns: 1fr 1fr; gap: 12px 20px; padding: 16px; }
   .settings-panel h2 { grid-column: 1 / -1; margin: 0; }
   .settings-row { margin: 0; }
-  .settings-keybar-row, .settings-actions { grid-column: 1 / -1; }
+  .settings-actions { grid-column: 1 / -1; }
   .settings-section { grid-column: 1 / -1; }
-  .settings-keybar-row .t1keybar-cfg { grid-template-columns: repeat(5, 1fr); }
  }
  /* The session row keeps to one line and scrolls sideways when it is full. Its
     styles live with the module that renders it (features/session-manager.mjs)
     and in the workspace stylesheet. */
  body[data-style="floyd"] button { font-size: 12px; }
  body[data-style="floyd"] .terminal-status, body[data-style="floyd"] .terminal-footer { font-size: 11px; }
- .keybar .kb-key:active, .keybar .kb-key.toggle.active, .t1button.active,
+ .t1button.active,
  body[data-style="floyd"] button:hover { color: var(--ui-on-accent, #14171b); }
  @media (max-width: 600px) {
   .terminal-header { padding: 8px; gap: 8px; }
@@ -409,6 +349,7 @@
  }
  </style>
  <link rel="stylesheet" href="/workspace.css">
+ <link rel="stylesheet" href="/input-deck.css">
 </head>
 <body class="workspace" data-style="default" data-theme="tokyo-night" data-device="desktop">
  <canvas id="fxCanvas" aria-hidden="true"></canvas>
@@ -442,10 +383,9 @@
    </div>
   </main>
 
-  <!-- iPhone key bar: compact single row of essentials. -->
-  <div class="keybar iphone" id="keybarIphone" role="toolbar" aria-label="Control keys"></div>
-  <!-- iPad key bar: wide — modifiers, navigation, arrows, symbols. -->
-  <div class="keybar ipad" id="keybarIpad" role="toolbar" aria-label="Control keys"></div>
+  <!-- On-screen keys for touch screens. One deck for every device; it lays
+       itself out for the width it is given (public/input-deck.mjs). -->
+  <div class="keybar" id="inputDeck"></div>
 
   <footer class="terminal-footer">
    <span id="footerMeta">Your shell, in focus</span>
@@ -511,6 +451,7 @@
   import { FitAddon } from '/node_modules/@xterm/addon-fit/lib/addon-fit.mjs';
  import { WebLinksAddon } from '/node_modules/@xterm/addon-web-links/lib/addon-web-links.mjs';
  import { InputGuard, bindInputGuard } from './input-guard.mjs';
+import { createInputDeck, trackViewport } from './input-deck.mjs';
 
   // ── Theme catalog ─────────────────────────────────────────────────────────
   // Stable preference keys map to calm studio palettes. Existing saved choices
@@ -615,8 +556,9 @@
   // and the real sendInput closure) sets this so key-bar buttons outside the
   // closure can emit control sequences.
   let sendInputFn = null;
-  // Modifier toggle state for the on-screen key bar (Ctrl / Alt as sticky).
-  let modState = { ctrl: false, alt: false };
+  // The on-screen keys. Built once; it reaches the current terminal through
+  // callbacks, so it survives the terminal being recreated on a reconnect.
+  let deck = null;
 
   // File/image drops become a server-side attachment plus a shell-quoted path
   // in the terminal. Never paste a data: URI or base64 stream into the PTY.
@@ -784,6 +726,8 @@
    root.setProperty('--ui-accent', t.ui.accent);
    root.setProperty('--ui-muted', t.ui.muted);
    root.setProperty('--ui-on-accent', t.ui.bg);
+   // The terminal's own background, for the room around it while typing.
+   root.setProperty('--term-bg', (t.xterm && t.xterm.background) || t.ui.bg);
    root.setProperty('--ui-danger', id === 'solarized-light' ? '#9c342c' : '#e2a69e');
    root.setProperty('--ui-warning', id === 'solarized-light' ? '#79561b' : '#dcc38b');
    document.querySelector('meta[name="theme-color"]')?.setAttribute('content', t.ui.bg);
@@ -877,187 +821,47 @@
    for (const chunk of queued) term?.write(chunk);
   }
 
-  // ── On-screen key bar ─────────────────────────────────────────────────────
-  // xterm control sequences for the keys missing on iOS/iPadOS keyboards.
-  const SEQ = {
-   esc: '\x1b',
-   tab: '\t',
-   enter: '\r',
-   del: '\x7f',
-   ctrlB: '\x02',
-   up: '\x1b[A', down: '\x1b[B', right: '\x1b[C', left: '\x1b[D',
-   home: '\x1b[H', end: '\x1b[F', pgup: '\x1b[5~', pgdn: '\x1b[6~'
-  };
-
-  function emitSeq(seq) {
-   if (!sendInputFn) return;
-   sendInputFn(seq);
-   // Sticky modifiers consume themselves on the next emit.
-   modState.ctrl = false;
-   modState.alt = false;
-   syncModButtons();
-  }
-
-  /** Map a literal character to its Ctrl / Alt combination if a mod is sticky. */
-  function emitLiteral(ch) {
-   if (!sendInputFn) return;
-   let out = ch;
-   if (modState.ctrl && ch.length === 1) {
-    // Ctrl+X = X & 0x1f (ASCII control code).
-    out = String.fromCharCode(ch.charCodeAt(0) & 0x1f);
+  // ── On-screen keys ───────────────────────────────────────────────────────
+  // The deck owns the keys, their modifiers, paste, copy and custom keys. This
+  // page tells it how to reach the shell and the terminal on screen.
+  function terminalText() {
+   if (!term) return '';
+   const buffer = term.buffer.active;
+   const lines = [];
+   for (let i = 0; i < buffer.length; i += 1) {
+    const line = buffer.getLine(i);
+    lines.push(line ? line.translateToString(true) : '');
    }
-   if (modState.alt && out.length === 1) {
-    // Alt prefix in xterm: ESC then the char.
-    out = '\x1b' + out;
-   }
-   sendInputFn(out);
-   modState.ctrl = false;
-   modState.alt = false;
-   syncModButtons();
-  }
-
-  function syncModButtons() {
-   document.querySelectorAll('.kb-key.toggle[data-mod]').forEach((b) => {
-    b.classList.toggle('active', !!modState[b.dataset.mod]);
-   });
-  }
-
-  /** Build a key element. kind: 'seq' | 'literal' | 'toggle' | 'special'. */
-  function makeKey(label, opts = {}) {
-   const el = document.createElement('button');
-   el.type = 'button';
-   el.className = 'kb-key';
-   el.textContent = label;
-   if (opts.title) el.title = opts.title;
-   if (opts.kind === 'toggle') {
-    el.classList.add('toggle');
-    if (opts.mod) el.dataset.mod = opts.mod;
-    el.addEventListener('click', () => {
-     const m = opts.mod;
-     if (!m) return;
-     // Toggling one mod clears the other (single sticky mod at a time).
-     modState[m] = !modState[m];
-     Object.keys(modState).forEach((k) => { if (k !== m) modState[k] = false; });
-     syncModButtons();
-    });
-   } else if (opts.kind === 'special' && opts.special === 'del') {
-    el.addEventListener('click', () => emitSeq(SEQ.del));
-   } else if (opts.seq) {
-    el.addEventListener('click', () => emitSeq(opts.seq));
-   } else if (opts.literal != null) {
-    el.addEventListener('click', () => emitLiteral(opts.literal));
-   }
-   return el;
-  }
-
-  function makeArrowPad() {
-   const wrap = document.createElement('div');
-   wrap.className = 'kb-arrows';
-   const top = document.createElement('div'); top.className = 'kb-row';
-   top.appendChild(makeKey('↑', { seq: SEQ.up, title: 'Up' }));
-   const mid = document.createElement('div'); mid.className = 'kb-row';
-   mid.appendChild(makeKey('←', { seq: SEQ.left, title: 'Left' }));
-   mid.appendChild(makeKey('↓', { seq: SEQ.down, title: 'Down' }));
-   mid.appendChild(makeKey('→', { seq: SEQ.right, title: 'Right' }));
-   wrap.appendChild(top);
-   wrap.appendChild(mid);
-   return wrap;
-  }
-
-  function makeGroup(children) {
-   const g = document.createElement('div');
-   g.className = 'kb-group';
-   children.forEach((c) => g.appendChild(c));
-   return g;
+   while (lines.length && !lines[lines.length - 1].trim()) lines.pop();
+   return lines.join('\n');
   }
 
   function buildKeyBars() {
-   const device = detectDevice();
-   document.body.dataset.device = device;
-   const iphone = $('#keybarIphone');
-   const ipad = $('#keybarIpad');
-
-   // iPhone: compact single row — essentials only.
-   iphone.innerHTML = '';
-   if (device === 'iphone') {
-    const modifiers = makeGroup([
-     makeKey('ESC', { seq: SEQ.esc, title: 'Escape' }),
-     makeKey('TAB', { seq: SEQ.tab, title: 'Tab' }),
-     makeKey('ENTER', { seq: SEQ.enter, title: 'Enter' }),
-     makeKey('Ctrl+b', { seq: SEQ.ctrlB, title: 'Send Ctrl+b to herdr' }),
-     makeKey('CTRL', { kind: 'toggle', mod: 'ctrl', title: 'Ctrl (sticky)' })
-    ]);
-    modifiers.dataset.kb = 'mod';
-    const arrows = makeGroup([
-     makeKey('←', { seq: SEQ.left }),
-     makeKey('↓', { seq: SEQ.down }),
-     makeKey('↑', { seq: SEQ.up }),
-     makeKey('→', { seq: SEQ.right })
-    ]);
-    arrows.dataset.kb = 'arrows';
-    const symbols = makeGroup([
-     makeKey('~', { literal: '~' }),
-     makeKey('/', { literal: '/' }),
-     makeKey('|', { literal: '|' }),
-     makeKey('-', { literal: '-' })
-    ]);
-    symbols.dataset.kb = 'symbols';
-    iphone.append(modifiers, arrows, symbols);
-   }
-
-   // iPad: two deliberate rows — modifiers/navigation, then arrows/symbols.
-   ipad.innerHTML = '';
-   if (device === 'ipad') {
-    const row1 = document.createElement('div');
-    row1.className = 'kb-grid-row';
-    const modifiers = makeGroup([
-     makeKey('ESC', { seq: SEQ.esc, title: 'Escape' }),
-     makeKey('TAB', { seq: SEQ.tab, title: 'Tab' }),
-     makeKey('ENTER', { seq: SEQ.enter, title: 'Enter' }),
-     makeKey('Ctrl+b', { seq: SEQ.ctrlB, title: 'Send Ctrl+b to herdr' }),
-     makeKey('CTRL', { kind: 'toggle', mod: 'ctrl', title: 'Ctrl (sticky)' }),
-     makeKey('ALT', { kind: 'toggle', mod: 'alt', title: 'Alt / Meta (sticky)' })
-    ]);
-    modifiers.dataset.kb = 'mod';
-    const navigation = makeGroup([
-     makeKey('HOME', { seq: SEQ.home }),
-     makeKey('END', { seq: SEQ.end }),
-     makeKey('PGUP', { seq: SEQ.pgup }),
-     makeKey('PGDN', { seq: SEQ.pgdn })
-    ]);
-    navigation.dataset.kb = 'nav';
-    row1.append(modifiers, navigation);
-
-    const row2 = document.createElement('div');
-    row2.className = 'kb-grid-row';
-    const arrows = document.createElement('div');
-    arrows.className = 'kb-arrow-cluster';
-    arrows.dataset.kb = 'arrows';
-    const blank = () => {
-     const spacer = document.createElement('span');
-     spacer.className = 'kb-arrow-empty';
-     spacer.setAttribute('aria-hidden', 'true');
-     return spacer;
-    };
-    arrows.append(
-     blank(),
-     makeKey('↑', { seq: SEQ.up, title: 'Up' }),
-     blank(),
-     makeKey('←', { seq: SEQ.left, title: 'Left' }),
-     makeKey('↓', { seq: SEQ.down, title: 'Down' }),
-     makeKey('→', { seq: SEQ.right, title: 'Right' })
-    );
-    const symbols = makeGroup([
-     makeKey('~', { literal: '~' }),
-     makeKey('/', { literal: '/' }),
-     makeKey('|', { literal: '|' }),
-     makeKey('-', { literal: '-' }),
-     makeKey('DEL', { kind: 'special', special: 'del', title: 'Delete' })
-    ]);
-    symbols.dataset.kb = 'symbols';
-    row2.append(arrows, symbols);
-    ipad.append(row1, row2);
-   }
+   document.body.dataset.device = detectDevice();
+   const mount = $('#inputDeck');
+   if (!mount) return;
+   if (deck) { deck.refresh(); return; }
+   deck = createInputDeck({
+    mount,
+    send: (data) => { if (sendInputFn) sendInputFn(data); },
+    focus: () => { try { term?.focus(); } catch (_) { /* no terminal */ } },
+    blur: () => { try { term?.blur(); } catch (_) { /* no terminal */ } },
+    isFocused: () => Boolean(term && term.textarea && document.activeElement === term.textarea),
+    paste: (text) => { if (term) term.paste(text); else if (sendInputFn) sendInputFn(text); },
+    getSelection: () => (term && term.hasSelection() ? term.getSelection() : ''),
+    getText: terminalText,
+    modes: () => ({ applicationCursor: Boolean(term?.modes?.applicationCursorKeysMode) }),
+    notify: (message) => __showToast(message, 'info'),
+    extraKeys: () => deckExtraKeys
+   });
+  }
+  // Keys other modules add (voice, for one). They sit in the row shown while
+  // the keyboard is away.
+  const deckExtraKeys = [];
+  function addDeckKey(key) {
+   if (!key || !key.id || deckExtraKeys.some((existing) => existing.id === key.id)) return;
+   deckExtraKeys.push(key);
+   deck?.refresh();
   }
 
   // ── Two-finger touch scroll (native iOS feel with momentum) ────────────────
@@ -1245,7 +1049,12 @@
     ws.send(JSON.stringify({ type: 'input', data }));
    }
   }
-  const guard = new InputGuard({ send: sendInput, identicalDedupeMs: 500 });
+  // Ctrl, Alt and Shift held on the deck apply to what the keyboard types
+  // next, exactly as they would on a real keyboard.
+  const guard = new InputGuard({
+   send: (data) => sendInput(deck ? deck.transformTyped(data) : data),
+   identicalDedupeMs: 500
+  });
   // Expose the sender to the on-screen key bar (outside this closure).
   sendInputFn = (data) => guard.send(data);
   bindAttachmentDrop();
@@ -2031,6 +1840,9 @@
 
   // ── Wire up ──────────────────────────────────────────────────────────────────
   buildThemeOptions();
+  // Where the visible screen is once a keyboard covers part of it; sets
+  // --vv-height / --vv-top and body.keyboard-open / body.typing-mode.
+  trackViewport({ onChange: () => scheduleFit(40) });
   buildKeyBars();
   applyStyle(lsGet(LS_STYLE, DEFAULT_STYLE));
   applyTheme(lsGet(LS_THEME, DEFAULT_THEME));
@@ -2144,6 +1956,9 @@
     get device() { return document.body.dataset.device || detectDevice(); },
     sendData: (data) => { if (sendInputFn) sendInputFn(data); },
     fit: () => scheduleFit(),
+    // The on-screen keys, and a way for a feature to add one of its own.
+    get deck() { return deck; },
+    addDeckKey,
     // Shell sessions, for the row and the Sessions list.
     sessions: () => sessionList.map((session) => ({ ...session })),
     sessionView: () => ({
@@ -2187,7 +2002,7 @@
   const FEATURE_MODULES = [
     'theme-system', 'keyboard-shortcuts', 'history-undo', 'autosave',
     'recent-commands', 'search', 'command-palette', 'toast-status',
-    'osc-bridge', 'links', 'zoom', 'keybar-config', 'voice-input', 'session-manager',
+    'osc-bridge', 'links', 'zoom', 'voice-input', 'session-manager',
     'status-metrics', 'export', 'clipboard', 'snippets', 'fontsize',
     'wake-fullscreen', 'desktop-palette', 'floating-palette',
     'haptic-keys', 'keepalive', 'multi-window-sync', 'phone-landscape-focus',
@@ -2262,15 +2077,16 @@
    // Test hooks for the key bar + resume.
    detectDevice,
    visibleKeyBar: () => {
-    const d = document.body.dataset.device;
-    if (d === 'iphone') return $('#keybarIphone');
-    if (d === 'ipad') return $('#keybarIpad');
-    return null;
+    const mount = $('#inputDeck');
+    return mount && mount.offsetParent !== null ? mount : null;
    },
    keyCount: () => {
-    const bar = (document.body.dataset.device === 'iphone' ? $('#keybarIphone') : $('#keybarIpad'));
-    return bar ? bar.querySelectorAll('.kb-key').length : 0;
+    const mount = $('#inputDeck');
+    return mount && mount.offsetParent !== null ? mount.querySelectorAll('.deck-key').length : 0;
    },
+   // The on-screen keys, and a way for a feature to add one of its own.
+   get deck() { return deck; },
+   addDeckKey,
    savedSession: () => rememberedSession(),
    // Attachment controls insert a shell-quoted path through the same guarded
    // input path as the keyboard and key bar.

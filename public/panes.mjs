@@ -5,6 +5,7 @@ import { chunkInput } from '/input-chunks.mjs';
 import { decodeClipboardText } from '/clipboard-text.mjs';
 import { currentVersion, loadAppVersion } from '/features/app-version.mjs';
 import { createViewedWatch, createPictureLoop } from '/browser-picture.mjs';
+import { createInputDeck, trackViewport } from '/input-deck.mjs';
 
 const API_ROOT = '/api/panes';
 const STATE_POLL_MS = 1200;
@@ -66,6 +67,7 @@ const els = {
   closeCancel: byId('close-cancel'),
   closeApprove: byId('close-approve'),
   keybar: byId('pane-keybar'),
+  deck: byId('pane-deck'),
   contextMenu: byId('pane-context-menu'),
   browserContextMenu: byId('browser-context-menu'),
   browserControl: byId('browser-control'),
@@ -602,16 +604,10 @@ function paneTitle(pane, index) {
   return `Terminal ${index + 1}`;
 }
 
-// ─── Terminal key bar ──────────────────────────────────────────────────────
-// Phones have no Esc/Tab/Ctrl/arrow keys. Emit the same xterm sequences as the
-// main terminal directly through the pane input queue, independent of focus.
-
-const PANE_SEQ = {
-  esc: '\x1b', tab: '\t',
-  up: '\x1b[A', down: '\x1b[B', right: '\x1b[C', left: '\x1b[D',
-  home: '\x1b[H', end: '\x1b[F', pgup: '\x1b[5~', pgdn: '\x1b[6~'
-};
-const paneMods = { ctrl: false, alt: false };
+// ─── On-screen keys ────────────────────────────────────────────────────────
+// A terminal pane on a touch screen gets the input deck (input-deck.mjs): the
+// keys a phone keyboard lacks, with Ctrl, Alt and Shift that also apply to
+// what the keyboard types. A browser pane gets a short row of page keys.
 
 function activeTerminalRecord() {
   const record = records.get(effectiveActivePaneId());
@@ -668,39 +664,46 @@ function closeReaderView() {
   settleKeyboard(document.activeElement, activeTab());
 }
 
-function syncPaneMods() {
-  if (!els.keybar) return;
-  els.keybar.querySelectorAll('.pane-key.toggle[data-mod]').forEach((button) => {
-    const active = Boolean(paneMods[button.dataset.mod]);
-    button.classList.toggle('active', active);
-    button.setAttribute('aria-pressed', active ? 'true' : 'false');
-  });
+function terminalText(record) {
+  if (!record || !record.term) return '';
+  const buffer = record.term.buffer.active;
+  const lines = [];
+  for (let i = 0; i < buffer.length; i++) {
+    const line = buffer.getLine(i);
+    lines.push(line ? line.translateToString(true) : '');
+  }
+  while (lines.length && !lines[lines.length - 1].trim()) lines.pop();
+  return lines.join('\n');
 }
 
-function clearPaneMods() {
-  paneMods.ctrl = false;
-  paneMods.alt = false;
-  syncPaneMods();
-}
-
-function emitPaneSequence(sequence) {
-  const record = activeTerminalRecord();
-  if (!record) return;
-  sendTerminalInput(record, sequence);
-  clearPaneMods();
-  if (record.term) record.term.focus();
-}
-
-function emitPaneLiteral(character) {
-  const record = activeTerminalRecord();
-  if (!record) return;
-  let output = character;
-  if (paneMods.ctrl && output.length === 1) output = String.fromCharCode(output.charCodeAt(0) & 0x1f);
-  if (paneMods.alt && output.length === 1) output = '\x1b' + output;
-  sendTerminalInput(record, output);
-  clearPaneMods();
-  if (record.term) record.term.focus();
-}
+// One deck for the page. It reaches whichever terminal pane is active through
+// these callbacks, so it does not need rebuilding when the active pane changes.
+const paneDeck = els.deck ? createInputDeck({
+  mount: els.deck,
+  send: (data) => {
+    const record = activeTerminalRecord();
+    if (record) sendTerminalInput(record, data);
+  },
+  focus: () => { activeTerminalRecord()?.term?.focus(); },
+  blur: () => { activeTerminalRecord()?.term?.blur(); },
+  isFocused: () => {
+    const term = activeTerminalRecord()?.term;
+    return Boolean(term && term.textarea && document.activeElement === term.textarea);
+  },
+  paste: (text) => {
+    const record = activeTerminalRecord();
+    if (record && record.term) record.term.paste(text);
+    else if (record) sendTerminalInput(record, text);
+  },
+  getSelection: () => {
+    const term = activeTerminalRecord()?.term;
+    return term && term.hasSelection() ? term.getSelection() : '';
+  },
+  getText: () => terminalText(activeTerminalRecord()),
+  modes: () => ({ applicationCursor: Boolean(activeTerminalRecord()?.term?.modes?.applicationCursorKeysMode) }),
+  notify: (message) => showNotice(message, 'info', 2600),
+  scheme: 'dark' // this page is dark whatever the device is set to
+}) : null;
 
 function makePaneKey(label, options = {}) {
   const button = document.createElement('button');
@@ -708,23 +711,6 @@ function makePaneKey(label, options = {}) {
   button.className = 'pane-key';
   button.textContent = label;
   if (options.title) button.title = options.title;
-  if (options.key) button.dataset.key = options.key;
-  if (options.toggle) {
-    button.classList.add('toggle');
-    button.dataset.mod = options.toggle;
-    button.setAttribute('aria-pressed', 'false');
-    button.addEventListener('click', () => {
-      paneMods[options.toggle] = !paneMods[options.toggle];
-      Object.keys(paneMods).forEach((name) => {
-        if (name !== options.toggle) paneMods[name] = false;
-      });
-      syncPaneMods();
-    });
-  } else if (options.sequence) {
-    button.addEventListener('click', () => emitPaneSequence(options.sequence));
-  } else if (options.literal) {
-    button.addEventListener('click', () => emitPaneLiteral(options.literal));
-  }
   return button;
 }
 
@@ -739,50 +725,36 @@ function makeBrowserKey(label, key, title) {
   return button;
 }
 
-function buildPaneKeybar(kind = 'terminal') {
-  if (!els.keybar || keybarKind === kind) return;
-  keybarKind = kind;
-  const keys = kind === 'browser'
-    ? [
-      makeBrowserKey('ENTER', 'Enter', 'Enter'),
-      makeBrowserKey('TAB', 'Tab', 'Tab'),
-      makeBrowserKey('ESC', 'Escape', 'Escape'),
-      makeBrowserKey('←', 'ArrowLeft', 'Left'),
-      makeBrowserKey('↑', 'ArrowUp', 'Up'),
-      makeBrowserKey('↓', 'ArrowDown', 'Down'),
-      makeBrowserKey('→', 'ArrowRight', 'Right'),
-      makeBrowserKey('⌫', 'Backspace', 'Backspace')
-    ]
-    : [
-      makePaneKey('ESC', { sequence: PANE_SEQ.esc, title: 'Escape' }),
-      makePaneKey('TAB', { sequence: PANE_SEQ.tab, title: 'Tab' }),
-      makePaneKey('CTRL', { toggle: 'ctrl', title: 'Ctrl (sticky)' }),
-      makePaneKey('ALT', { toggle: 'alt', title: 'Alt (sticky)' }),
-      makePaneKey('C', { literal: 'c', key: 'c', title: 'C; with CTRL active sends Ctrl+C' }),
-      makePaneKey('←', { sequence: PANE_SEQ.left, title: 'Left' }),
-      makePaneKey('↑', { sequence: PANE_SEQ.up, title: 'Up' }),
-      makePaneKey('↓', { sequence: PANE_SEQ.down, title: 'Down' }),
-      makePaneKey('→', { sequence: PANE_SEQ.right, title: 'Right' }),
-      makePaneKey('HOME', { sequence: PANE_SEQ.home, title: 'Home' }),
-      makePaneKey('END', { sequence: PANE_SEQ.end, title: 'End' }),
-      makePaneKey('PGUP', { sequence: PANE_SEQ.pgup, title: 'Page Up' }),
-      makePaneKey('PGDN', { sequence: PANE_SEQ.pgdn, title: 'Page Down' })
-    ];
-  els.keybar.replaceChildren(...keys);
+function buildBrowserKeybar() {
+  if (!els.keybar || keybarKind === 'browser') return;
+  keybarKind = 'browser';
+  els.keybar.replaceChildren(
+    makeBrowserKey('ENTER', 'Enter', 'Enter'),
+    makeBrowserKey('TAB', 'Tab', 'Tab'),
+    makeBrowserKey('ESC', 'Escape', 'Escape'),
+    makeBrowserKey('←', 'ArrowLeft', 'Left'),
+    makeBrowserKey('↑', 'ArrowUp', 'Up'),
+    makeBrowserKey('↓', 'ArrowDown', 'Down'),
+    makeBrowserKey('→', 'ArrowRight', 'Right'),
+    makeBrowserKey('⌫', 'Backspace', 'Backspace')
+  );
 }
 
 function updateKeybar() {
-  if (!els.keybar) return;
   const record = activeTerminalRecord();
   const active = records.get(effectiveActivePaneId());
-  if (active && active.kind === 'browser') {
-    buildPaneKeybar('browser');
-    els.keybar.hidden = false;
-  } else if (record) {
-    buildPaneKeybar('terminal');
-    els.keybar.hidden = false;
-  } else {
-    els.keybar.hidden = true;
+  const browser = Boolean(active && active.kind === 'browser');
+  if (els.keybar) {
+    if (browser) buildBrowserKeybar();
+    els.keybar.hidden = !browser;
+  }
+  if (els.deck) {
+    const show = Boolean(record);
+    if (els.deck.hidden !== !show) {
+      els.deck.hidden = !show;
+      // The deck could not measure itself while hidden.
+      if (show) paneDeck?.refresh();
+    }
   }
   if (els.menuReader) els.menuReader.disabled = !active;
   if (els.menuFontUp) els.menuFontUp.disabled = !record;
@@ -1741,7 +1713,8 @@ function mountTerminal(record) {
     return false;
   });
   term.onData((data) => {
-    if (!record.disposed && data) sendTerminalInput(record, data);
+    // Ctrl, Alt and Shift held on the on-screen keys apply to what is typed.
+    if (!record.disposed && data) sendTerminalInput(record, paneDeck ? paneDeck.transformTyped(data) : data);
   });
   term.onResize(({ cols, rows }) => {
     if (!record.disposed && !record.opensWide) sendTerminalResize(record, cols, rows);
@@ -3115,15 +3088,9 @@ Object.defineProperty(window.__panes, '__debug', {
   enumerable: false
 });
 
-const syncKeyboardInset = () => {
-  const viewport = window.visualViewport;
-  const inset = viewport ? Math.max(0, window.innerHeight - viewport.height - viewport.offsetTop) : 0;
-  document.documentElement.style.setProperty('--keyboard-inset', `${Math.round(inset)}px`);
-  document.body.classList.toggle('keyboard-open', inset > 80);
-};
-window.visualViewport?.addEventListener('resize', syncKeyboardInset);
-window.visualViewport?.addEventListener('scroll', syncKeyboardInset);
-syncKeyboardInset();
+// Where the visible screen is once a keyboard covers part of it: sets
+// --vv-top, --vv-height, --keyboard-inset and body.keyboard-open / typing-mode.
+trackViewport();
 
 let layoutResizeFrame = 0;
 window.addEventListener('resize', () => {
@@ -3175,7 +3142,7 @@ document.addEventListener('beforeinput', (event) => {
   event.preventDefault();
 }, { capture: true });
 
-buildPaneKeybar();
+updateKeybar();
 bindEvents();
 void loadAppVersion().then((version) => { if (version) updateDocumentTitle(activeTab()); });
 void bootstrap();

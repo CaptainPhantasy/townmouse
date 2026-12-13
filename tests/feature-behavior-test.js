@@ -261,7 +261,7 @@ async function run() {
       device: window.__terminalOne.device,
       features: window.__t1Features || [],
       smartSuggest: !!document.querySelector('.t1-smart-suggest'),
-      voiceKey: !!document.querySelector('#keybarIphone .t1voice-key'),
+      voiceKey: !!document.querySelector('#inputDeck [data-extra="voice"]'),
       swipeHistory: !!document.querySelector('.t1-swipe-history-tray'),
       chromeFab: !!document.querySelector('.t1-chrome-fab')
     }));
@@ -270,7 +270,7 @@ async function run() {
     assert(phoneState.features.includes('swipe-history'), 'swipe-history loaded on iphone');
     assert(phoneState.features.includes('phone-landscape-focus'), 'phone-landscape-focus loaded on iphone');
     assert(phoneState.smartSuggest, 'smart-suggest bar rendered on iphone');
-    assert(phoneState.voiceKey, 'voice-input key rendered on iphone keybar');
+    assert(phoneState.voiceKey, 'voice-input key rendered among the on-screen keys');
     assert(phoneState.swipeHistory, 'swipe-history tray rendered on iphone');
     assert(phoneState.chromeFab, 'chrome toggle (.t1-chrome-fab) rendered on iphone');
     await phone.close();

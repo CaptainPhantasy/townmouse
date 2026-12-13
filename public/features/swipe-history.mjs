@@ -113,7 +113,7 @@ export function init(T1) {
   function close() { tray.classList.remove('open'); }
 
   // Swipe up from the bottom key bar opens the tray.
-  const keybar = document.getElementById('keybarIphone');
+  const keybar = document.getElementById('inputDeck');
   if (keybar) {
     let startY = 0;
     let startX = 0;

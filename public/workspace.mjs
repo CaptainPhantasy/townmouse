@@ -1018,7 +1018,6 @@ export async function init(T1) {
     browser.classList.remove('share-open');
     setShareExpanded(false);
     renderTabs();
-    wakeChrome();
     window.dispatchEvent(new Event('resize'));
   }
 
@@ -1034,7 +1033,6 @@ export async function init(T1) {
     $('browser-url').value = tab.url === 'about:blank' ? '' : tab.url;
     updateBrowserState();
     renderTabs();
-    wakeChrome();
     await resizeViewer();
     await refresh();
     window.dispatchEvent(new Event('resize'));
@@ -1556,49 +1554,10 @@ export async function init(T1) {
   T1.onTermReady?.(() => { applyTerminalMotion(); setTimeout(applyTerminalMotion, 80); });
   document.getElementById('themeSelect')?.addEventListener('change', () => setTimeout(applyTerminalMotion, 0));
 
-  const phoneKeybar = $('keybarIphone');
-  if (phoneKeybar && !phoneKeybar.querySelector('.kb-keys-toggle')) {
-    const group = phoneKeybar.querySelector('.kb-group');
-    if (group) {
-      const toggle = document.createElement('button');
-      toggle.type = 'button';
-      toggle.className = 'kb-key kb-keys-toggle';
-      toggle.title = 'More control keys';
-      toggle.setAttribute('aria-label', 'More control keys');
-      toggle.setAttribute('aria-expanded', 'false');
-      toggle.innerHTML = icon('chevron');
-      toggle.addEventListener('click', () => {
-        const open = phoneKeybar.classList.toggle('keys-expanded');
-        toggle.setAttribute('aria-expanded', String(open));
-      });
-      group.append(toggle);
-    }
-  }
-
-  const syncKeyboardInset = () => {
-    const viewport = window.visualViewport;
-    const inset = viewport ? Math.max(0, window.innerHeight - viewport.height - viewport.offsetTop) : 0;
-    document.documentElement.style.setProperty('--keyboard-inset', `${Math.round(inset)}px`);
-    body.classList.toggle('keyboard-open', inset > 80);
-  };
-  window.visualViewport?.addEventListener('resize', syncKeyboardInset);
-  window.visualViewport?.addEventListener('scroll', syncKeyboardInset);
-  syncKeyboardInset();
+  // The on-screen keys and the keyboard-aware layout live in input-deck.mjs;
+  // index.html mounts the deck and starts trackViewport().
 
   $('workspace-server').textContent = location.host ? 'Local server · ' + location.host : 'Local server';
-
-  // The voice feature appends its group after the key bar is built. Move it into
-  // the tablet's second grid row so it keeps a stable slot.
-  const ipadBar = $('keybarIpad');
-  if (ipadBar) {
-    const rows = [...ipadBar.querySelectorAll(':scope > .kb-grid-row')];
-    if (rows.length) {
-      for (const group of [...ipadBar.querySelectorAll(':scope > .kb-group')]) {
-        group.dataset.kb = group.dataset.kb || 'voice';
-        rows[rows.length - 1].append(group);
-      }
-    }
-  }
 
   try {
     key = (await api('/bootstrap')).key;
@@ -1640,76 +1599,10 @@ export async function init(T1) {
   requestAnimationFrame(() => { T1.fit?.(); window.dispatchEvent(new Event('resize')); });
   setTimeout(() => { T1.fit?.(); }, 200);
 
-  // ── Phone chrome auto-collapse ─────────────────────────────────────────────
-  // The terminal and browser are the product. On a phone, all chrome except the
-  // bottom navigation collapses after seven seconds without a touch; the next
-  // touch brings it back. The first touch on the content only wakes the chrome.
-  const phoneChromeQuery = window.matchMedia('(max-width: 699px)');
-  const CHROME_IDLE_MS = 7000;
-  let chromeIdleTimer = null;
-
-  function chromeIdleBlocked() {
-    if (document.hidden) return true;
-    if (document.querySelector('dialog[open]')) return true;
-    const active = document.activeElement;
-    return !!(active && active.matches('input, textarea, select, [contenteditable="true"]') &&
-      !active.closest('.terminal-container'));
-  }
-  function clearChromeIdleTimer() {
-    if (chromeIdleTimer) { clearTimeout(chromeIdleTimer); chromeIdleTimer = null; }
-  }
-  function refitAfterChromeChange() {
-    requestAnimationFrame(() => { T1.fit?.(); window.dispatchEvent(new Event('resize')); });
-  }
-  function collapseChrome() {
-    if (!phoneChromeQuery.matches || chromeIdleBlocked()) return;
-    body.classList.add('chrome-idle');
-    clearChromeIdleTimer();
-    refitAfterChromeChange();
-  }
-  function wakeChrome() {
-    if (body.classList.contains('chrome-idle')) {
-      body.classList.remove('chrome-idle');
-      refitAfterChromeChange();
-    }
-    scheduleChromeIdle();
-  }
-  function scheduleChromeIdle() {
-    clearChromeIdleTimer();
-    if (!phoneChromeQuery.matches) { body.classList.remove('chrome-idle'); return; }
-    if (chromeIdleBlocked()) {
-      if (!document.hidden) chromeIdleTimer = setTimeout(scheduleChromeIdle, 1000);
-      return;
-    }
-    chromeIdleTimer = setTimeout(() => {
-      chromeIdleTimer = null;
-      if (chromeIdleBlocked()) scheduleChromeIdle();
-      else collapseChrome();
-    }, CHROME_IDLE_MS);
-  }
-
-  document.addEventListener('pointerdown', () => {
-    // Waking the chrome must not eat the gesture: the same tap still reaches
-    // the terminal or browser underneath. A second tap is not required.
-    wakeChrome();
-  }, { capture: true });
-  document.addEventListener('keydown', () => wakeChrome(), { capture: true });
-  document.addEventListener('input', () => wakeChrome(), { capture: true });
-  document.addEventListener('focusin', () => { clearChromeIdleTimer(); scheduleChromeIdle(); });
-  document.addEventListener('focusout', () => setTimeout(scheduleChromeIdle, 0));
-  document.addEventListener('visibilitychange', () => {
-    if (document.hidden) clearChromeIdleTimer();
-    else scheduleChromeIdle();
-  });
-  phoneChromeQuery.addEventListener?.('change', () => {
-    if (!phoneChromeQuery.matches) {
-      body.classList.remove('chrome-idle');
-      clearChromeIdleTimer();
-    } else {
-      scheduleChromeIdle();
-    }
-  });
-  scheduleChromeIdle();
+  // The page does not rearrange itself on a timer. A terminal that changes
+  // size on its own redraws whatever is running in it and moves text out from
+  // under a finger. Room is given to the terminal when a person starts typing
+  // (typing mode, workspace.css) and returned when they put the keyboard away.
 
   window.__workspace = { ready: true };
 }

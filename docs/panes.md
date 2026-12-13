@@ -42,8 +42,12 @@ runaway agent runs out of room before it runs the machine out of memory.
   page-type field.
 - Drag a divider to resize panes, use Arrow/Home/End while a divider is focused,
   or double-click it to reset. Ratios are remembered per tab.
-- The phone key bar above the bottom navigation provides Esc, Tab, sticky
-  Ctrl/Alt, C, arrows, Home/End, PgUp/PgDn. Ctrl then C sends SIGINT.
+- On a touch screen a terminal pane has on-screen keys above the workspace
+  bar: Esc, Tab, arrows, Ctrl, Alt and Shift (one tap for the next key, two to
+  lock; they apply to typed letters too), and a strip with paste, copy,
+  Home/End, PgUp/PgDn, twenty Ctrl chords, F1 to F12, symbols and keys you
+  define. Ctrl then c, or the ^C key, sends SIGINT. A browser pane has a short
+  row of page keys instead.
 - Right-click or long-press a terminal for Copy, Paste, Select all, Clear, and
   Reader. Reader is a word-wrapped transcript; the live pane remains a cell
   grid. Menu also has smaller/larger text, and a shortcut sheet.

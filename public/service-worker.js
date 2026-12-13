@@ -17,6 +17,8 @@ const OFFLINE_ASSETS = [
   '/brand/townmouse-monocled.webp',
   '/brand/floydslabs-credit.webp',
   '/input-guard.mjs',
+  '/input-deck.mjs',
+  '/input-deck.css',
   '/node_modules/@xterm/xterm/css/xterm.css',
   '/node_modules/@xterm/xterm/lib/xterm.mjs',
   '/node_modules/@xterm/addon-fit/lib/addon-fit.mjs',

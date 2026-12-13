@@ -104,9 +104,12 @@ async function run() {
     const puppeteer = require('puppeteer');
     browser = await puppeteer.launch({ headless: true, args: ['--no-sandbox', '--disable-setuid-sandbox'] });
 
-    async function loadPage(userAgent) {
+    async function loadPage(userAgent, viewport = null) {
       const pg = await browser.newPage();
       if (userAgent) await pg.setUserAgent(userAgent);
+      // A phone is a narrow touch screen, not only a browser name: the
+      // on-screen keys follow the screen, so the test gives it one.
+      if (viewport) await pg.setViewport(viewport);
       await pg.goto(BASE_URL, { waitUntil: 'domcontentloaded' });
       await pg.waitForFunction('window.__terminalOne && window.__terminalOne.themes().length > 0', { timeout: 10000 });
       return pg;
@@ -117,7 +120,7 @@ async function run() {
       await pg.waitForFunction(() => Array.from(document.querySelectorAll('.t1snip-chip')).some((b) => b.textContent === 'Ctrl+b'));
       const result = await pg.evaluate((id) => {
         const bar = document.getElementById(id);
-        const shortcut = Array.from(bar.querySelectorAll('button')).find((b) => b.textContent === 'Ctrl+b');
+        const shortcut = bar.querySelector('[data-key="ctrl-b"]');
         const snippet = Array.from(document.querySelectorAll('.t1snip-chip')).find((b) => b.textContent === 'Ctrl+b');
         if (!shortcut || !snippet) return { missing: true };
         const frames = [];
@@ -132,7 +135,7 @@ async function run() {
           shortcut.click();
           bar.querySelector('[data-mod="alt"]')?.click();
           shortcut.click();
-          const activeModifiers = bar.querySelectorAll('.toggle.active').length;
+          const activeModifiers = bar.querySelectorAll('.is-armed, .is-locked').length;
           const toggle = Array.from(document.querySelectorAll('#t1toolbar button')).find((b) => b.textContent === 'Snippets');
           toggle.click();
           const snippetVisible = getComputedStyle(snippet.parentElement).display !== 'none';
@@ -161,30 +164,30 @@ async function run() {
     await desktop.close();
 
     // iPhone UA.
-    const iphone = await loadPage('Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1');
+    const iphone = await loadPage('Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1',
+      { width: 393, height: 852, deviceScaleFactor: 2, isMobile: true, hasTouch: true });
     const iInfo = await iphone.evaluate(() => {
-      const bar = document.getElementById('keybarIphone');
+      const bar = document.getElementById('inputDeck');
       const cs = bar ? getComputedStyle(bar).display : 'none';
       return {
         device: window.__terminalOne.device,
         display: cs,
         keyCount: window.__terminalOne.keyCount(),
-        labels: Array.from(document.querySelectorAll('#keybarIphone .kb-key')).map((b) => b.textContent.trim())
+        labels: Array.from(document.querySelectorAll('#inputDeck .deck-key')).map((b) => b.dataset.key)
       };
     });
     assert(iInfo.device === 'iphone', `iPhone UA detected as "${iInfo.device}"`);
-    assert(iInfo.display === 'flex', `iPhone key bar visible (display=${iInfo.display})`);
-    assert(iInfo.keyCount >= 12, `iPhone key bar has at least 12 keys (got ${iInfo.keyCount})`);
-    assert(iInfo.labels.includes('ENTER'), 'iPhone bar includes ENTER');
-    assert(iInfo.labels.includes('ESC'), 'iPhone bar includes ESC');
-    assert(iInfo.labels.includes('CTRL'), 'iPhone bar includes CTRL');
-    assert(iInfo.labels.includes('Ctrl+b'), 'iPhone bar includes one-tap herdr shortcut');
-    assert(iInfo.labels.includes('↑'), 'iPhone bar includes arrow up');
-    await verifyCtrlB(iphone, 'keybarIphone');
+    assert(iInfo.display === 'flex', `iPhone keys visible (display=${iInfo.display})`);
+    assert(iInfo.keyCount >= 60, `iPhone has the full set of keys (got ${iInfo.keyCount})`);
+    for (const id of ['enter', 'esc', 'tab', 'ctrl', 'alt', 'shift', 'up', 'paste', 'copy', 'ctrl-c', 'ctrl-b', 'f1', 'f12', 'keyboard']) {
+      assert(iInfo.labels.includes(id), `iPhone keys include ${id}`);
+    }
+    await verifyCtrlB(iphone, 'inputDeck');
     await iphone.close();
 
     // iPad UA (desktop-style on iPadOS 13+).
-    const ipad = await loadPage('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15');
+    const ipad = await loadPage('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15',
+      { width: 820, height: 1180, deviceScaleFactor: 2, isMobile: true, hasTouch: true });
     // Simulate touch + MacIntel platform so detectDevice sees an iPad.
     await ipad.evaluateOnNewDocument(() => {
       Object.defineProperty(navigator, 'platform', { get: () => 'MacIntel' });
@@ -193,22 +196,22 @@ async function run() {
     await ipad.goto(BASE_URL, { waitUntil: 'domcontentloaded' });
     await ipad.waitForFunction('window.__terminalOne && window.__terminalOne.themes().length > 0', { timeout: 10000 });
     const iPadInfo = await ipad.evaluate(() => {
-      const bar = document.getElementById('keybarIpad');
+      const bar = document.getElementById('inputDeck');
       const cs = bar ? getComputedStyle(bar).display : 'none';
       return {
         device: window.__terminalOne.device,
         display: cs,
         keyCount: window.__terminalOne.keyCount(),
-        labels: Array.from(document.querySelectorAll('#keybarIpad .kb-key')).map((b) => b.textContent.trim())
+        labels: Array.from(document.querySelectorAll('#inputDeck .deck-key')).map((b) => b.dataset.key)
       };
     });
     assert(iPadInfo.device === 'ipad', `iPad (MacIntel+touch) detected as "${iPadInfo.device}"`);
-    assert(iPadInfo.display === 'flex', `iPad key bar visible (display=${iPadInfo.display})`);
-    assert(iPadInfo.keyCount >= 15, `iPad key bar has >=15 keys (got ${iPadInfo.keyCount})`);
-    assert(iPadInfo.labels.includes('ALT'), 'iPad bar includes ALT');
-    assert(iPadInfo.labels.includes('HOME'), 'iPad bar includes HOME');
-    assert(iPadInfo.labels.includes('DEL'), 'iPad bar includes DEL');
-    await verifyCtrlB(ipad, 'keybarIpad');
+    assert(iPadInfo.display === 'flex', `iPad keys visible (display=${iPadInfo.display})`);
+    assert(iPadInfo.keyCount >= 60, `iPad has the full set of keys (got ${iPadInfo.keyCount})`);
+    for (const id of ['alt', 'home', 'end', 'del', 'pgup', 'pgdn', 'f1', 'f12']) {
+      assert(iPadInfo.labels.includes(id), `iPad keys include ${id}`);
+    }
+    await verifyCtrlB(ipad, 'inputDeck');
 
     // Touch-scroll handler attachment: two-finger touch should be wired.
     const touch = await ipad.evaluate(() => {

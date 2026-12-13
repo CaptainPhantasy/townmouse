@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import {
   encodeKey, applyModifiers, controlCode, modifierParam, parseKeyText, parseCustomKeys,
   createModifierState, MOD_OFF, MOD_ARMED, MOD_LOCKED, layoutFor, KEYS, PRIMARY, GROUPS, CLOSED_ROW,
-  decodeKey, modifyTyped
+  decodeKey, modifyTyped, bufferText
 } from '../public/input-deck.mjs';
 
 const ESC = '\x1b';
@@ -260,4 +260,38 @@ test('every key named in a layout exists and does exactly one thing', () => {
   assert.equal(KEYS['ctrl-j'].send, '\n');
   for (const group of GROUPS) assert.equal(group.keys.length, 10, `${group.name} is ten keys`);
   assert.equal(KEYS.shifttab.send, `${ESC}[Z`);
+});
+
+// What xterm hands out: rows, each saying whether it continues the row above.
+function fakeBuffer(rows) {
+  return {
+    length: rows.length,
+    getLine: (index) => (rows[index] ? { isWrapped: Boolean(rows[index][1]), translateToString: () => rows[index][0] } : undefined)
+  };
+}
+
+test('a line the terminal wrapped onto several rows is read back as one line', () => {
+  const buffer = fakeBuffer([
+    ['$ curl https://example.test/a/very/long/'],
+    ['address/that/does/not/fit/on/one/row?wi', true],
+    ['th=a-query', true],
+    ['done'],
+    [''],
+    ['echo one two '],   // the space the program wrote at the edge is part of the line
+    ['three', true],
+    [''],
+    ['']
+  ]);
+  assert.equal(bufferText(buffer), [
+    '$ curl https://example.test/a/very/long/address/that/does/not/fit/on/one/row?with=a-query',
+    'done',
+    '',
+    'echo one two three'
+  ].join('\n'));
+});
+
+test('rows that do not continue stay separate lines, and nothing is not text', () => {
+  assert.equal(bufferText(fakeBuffer([['a'], ['b'], ['']])), 'a\nb');
+  assert.equal(bufferText(fakeBuffer([])), '');
+  assert.equal(bufferText(null), '');
 });

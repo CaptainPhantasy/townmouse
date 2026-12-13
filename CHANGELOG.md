@@ -17,7 +17,11 @@ Townmouse is version 0.6.0 and is licensed AGPL-3.0-only. The 1.0.x entries belo
 - **Keys of your own.** Add a label and what it sends (`^C`, `\n`, `\e`, `\t`, `\xNN`, or plain text); they lead the strip.
 - **With the keyboard away**, a row of Enter, Space, Backspace, y, n and q answers prompts and drives full-screen programs without raising the keyboard.
 - A tap on an on-screen key never takes the keyboard away from the terminal.
-- **Paste goes to the terminal you were looking at when you asked, or nowhere.** The clipboard can take a moment to answer, and the paste sheet stays open as long as you like. If an agent shows one of its own shells, or brings one of its own panes forward, in that time, nothing is pasted and the page says so. What was on your clipboard is never typed into a shell you did not choose.
+- **Paste goes to the terminal you were typing in when you asked, or nowhere.** The clipboard can take a moment to answer, and the paste sheet stays open as long as you like. If an agent shows one of its own shells in that time, nothing is pasted and the page says so. What was on your clipboard is never typed into a shell you did not choose.
+- **In the pane workspace the on-screen keys, Paste and Copy act on the pane that has your keyboard.** They used to follow the workspace's active pane, which an agent may move to one of its own panes at any moment; that moves the outline, and no longer moves your keys or your paste. With the keyboard away they stay with the pane you last chose on that device.
+- **The Paste in the Tools drawer is a real paste.** It goes through the same path as the on-screen Paste: held modifiers do not change it, it is wrapped as a paste when the shell asks for that, and it is bound to the terminal you were looking at. Text a tool sends for you (a snippet, a line from the history) is never changed by a held modifier either.
+- **A long line is copied whole.** The copy view and Copy all used to break a wrapped line at every row; an address or a command now comes back as the one line it was.
+- **A swipe that starts on Backspace or an arrow is not a press.** Those keys acted the moment a finger landed, so the swipe up that opens the command history also deleted a character or moved the cursor. They now act when the finger lifts where it landed, or after it has rested there (0.18 s) to start repeating.
 - In a narrow desktop window, the pane workspace leaves the keyboard with the keys' own sheets (the key editor, the paste field) when a pane is added or removed elsewhere.
 
 ### Removed

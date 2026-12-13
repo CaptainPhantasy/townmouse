@@ -13,12 +13,20 @@ export function init(T1) {
       T1.toast('Clipboard read not supported — use keyboard paste', 'warn');
       return;
     }
+    // The terminal in front of the person now. The clipboard may take its
+    // time to answer; the text is for this terminal and no other, and it is a
+    // paste, so keys held on the on-screen keys do not change it.
+    const target = typeof T1.pasteTarget === 'function' ? T1.pasteTarget() : undefined;
+    let text = '';
     try {
-      const text = await navigator.clipboard.readText();
-      if (text) T1.sendData(text);
+      text = await navigator.clipboard.readText();
     } catch (_) {
       T1.toast('Clipboard read blocked by the browser', 'warn');
+      return;
     }
+    if (!text) return;
+    if (typeof T1.paste === 'function') T1.paste(text, target);
+    else T1.sendData(text);
   });
 
   const copy = T1.ui.makeButton('Copy', 'Copy terminal selection', async () => {

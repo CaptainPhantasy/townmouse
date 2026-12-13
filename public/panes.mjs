@@ -5,7 +5,7 @@ import { chunkInput } from '/input-chunks.mjs';
 import { decodeClipboardText } from '/clipboard-text.mjs';
 import { currentVersion, loadAppVersion } from '/features/app-version.mjs';
 import { createViewedWatch, createPictureLoop } from '/browser-picture.mjs';
-import { createInputDeck, trackViewport, watchPaste } from '/input-deck.mjs';
+import { createInputDeck, trackViewport, watchPaste, bufferText } from '/input-deck.mjs';
 
 const API_ROOT = '/api/panes';
 const STATE_POLL_MS = 1200;
@@ -614,6 +614,31 @@ function activeTerminalRecord() {
   return record && record.kind === 'terminal' && !record.disposed ? record : null;
 }
 
+// Which pane the on-screen keys act on. It is the one this person is typing
+// into: the pane that has the keyboard. The workspace's active pane is not
+// that. It is shared by every page and device, and an agent may bring one of
+// its own panes forward at any moment, which moves the outline and nothing
+// else: the keyboard stays where it was, and so must the keys, the paste and
+// the copy. With the keyboard in no pane, they stay with the pane this
+// person last chose on this page; only when they have chosen none here do
+// they follow the active pane.
+let paneChosenHere = null;
+
+function paneWithTheKeys() {
+  const focused = document.activeElement;
+  const root = focused && focused !== document.body && typeof focused.closest === 'function' ? focused.closest('.pane') : null;
+  const holding = root ? records.get(root.dataset.paneId) : null;
+  if (holding && !holding.disposed) return holding;
+  const chosen = paneChosenHere ? records.get(paneChosenHere) : null;
+  if (chosen && !chosen.disposed) return chosen;
+  return records.get(effectiveActivePaneId()) || null;
+}
+
+function deckTerminalRecord() {
+  const record = paneWithTheKeys();
+  return record && record.kind === 'terminal' && !record.disposed ? record : null;
+}
+
 async function refreshReaderView() {
   const paneId = effectiveActivePaneId();
   const record = records.get(paneId);
@@ -664,42 +689,36 @@ function closeReaderView() {
   settleKeyboard(document.activeElement, activeTab());
 }
 
+// A line that wrapped onto several rows comes back as one line.
 function terminalText(record) {
-  if (!record || !record.term) return '';
-  const buffer = record.term.buffer.active;
-  const lines = [];
-  for (let i = 0; i < buffer.length; i++) {
-    const line = buffer.getLine(i);
-    lines.push(line ? line.translateToString(true) : '');
-  }
-  while (lines.length && !lines[lines.length - 1].trim()) lines.pop();
-  return lines.join('\n');
+  return record && record.term ? bufferText(record.term.buffer.active) : '';
 }
 
-// One deck for the page. It reaches whichever terminal pane is active through
-// these callbacks, so it does not need rebuilding when the active pane changes.
+// One deck for the page. It reaches the terminal pane this person is typing
+// into (deckTerminalRecord) through these callbacks, so it does not need
+// rebuilding when that changes.
 const paneDeck = els.deck ? createInputDeck({
   mount: els.deck,
   send: (data) => {
-    const record = activeTerminalRecord();
+    const record = deckTerminalRecord();
     if (record) sendTerminalInput(record, data);
   },
-  focus: () => { activeTerminalRecord()?.term?.focus(); },
-  blur: () => { activeTerminalRecord()?.term?.blur(); },
+  focus: () => { deckTerminalRecord()?.term?.focus(); },
+  blur: () => { deckTerminalRecord()?.term?.blur(); },
   isFocused: () => {
-    const term = activeTerminalRecord()?.term;
+    const term = deckTerminalRecord()?.term;
     return Boolean(term && term.textarea && document.activeElement === term.textarea);
   },
   // Paste is not instant: the clipboard may ask the person first, and the
   // paste sheet stays open as long as they like. The pane is chosen when they
-  // ask. An agent may bring one of its own panes forward at any moment, so if
-  // a different pane is active when the text arrives, nothing is pasted: what
-  // was on the clipboard never lands in a pane the person did not choose.
-  pasteTarget: () => { const record = activeTerminalRecord(); return record ? record.id : null; },
+  // ask, and it is theirs to choose: an agent bringing one of its own panes
+  // forward does not change it. If the person has moved to another pane by
+  // the time the text arrives, or the pane is gone, nothing is pasted.
+  pasteTarget: () => { const record = deckTerminalRecord(); return record ? record.id : null; },
   paste: (text, chosen) => {
-    const record = activeTerminalRecord();
+    const record = deckTerminalRecord();
     if (!record || record.id !== chosen) {
-      showNotice('The active pane changed before the paste arrived. Nothing was pasted.', 'error');
+      showNotice('The pane changed before the paste arrived. Nothing was pasted.', 'error');
       return false;
     }
     if (record.term) record.term.paste(text);
@@ -707,11 +726,11 @@ const paneDeck = els.deck ? createInputDeck({
     return true;
   },
   getSelection: () => {
-    const term = activeTerminalRecord()?.term;
+    const term = deckTerminalRecord()?.term;
     return term && term.hasSelection() ? term.getSelection() : '';
   },
-  getText: () => terminalText(activeTerminalRecord()),
-  modes: () => ({ applicationCursor: Boolean(activeTerminalRecord()?.term?.modes?.applicationCursorKeysMode) }),
+  getText: () => terminalText(deckTerminalRecord()),
+  modes: () => ({ applicationCursor: Boolean(deckTerminalRecord()?.term?.modes?.applicationCursorKeysMode) }),
   notify: (message) => showNotice(message, 'info', 2600),
   scheme: 'dark' // this page is dark whatever the device is set to
 }) : null;
@@ -730,7 +749,7 @@ let keybarKind = '';
 function makeBrowserKey(label, key, title) {
   const button = makePaneKey(label, { title });
   button.addEventListener('click', () => {
-    const record = records.get(effectiveActivePaneId());
+    const record = paneWithTheKeys();
     if (record && record.kind === 'browser') void browserAction(record, 'key', { key });
   });
   return button;
@@ -752,9 +771,11 @@ function buildBrowserKeybar() {
 }
 
 function updateKeybar() {
-  const record = activeTerminalRecord();
+  // The keys shown are for the pane this person is typing into.
+  const record = deckTerminalRecord();
   const active = records.get(effectiveActivePaneId());
-  const browser = Boolean(active && active.kind === 'browser');
+  const mine = paneWithTheKeys();
+  const browser = Boolean(mine && mine.kind === 'browser');
   if (els.keybar) {
     if (browser) buildBrowserKeybar();
     els.keybar.hidden = !browser;
@@ -1535,6 +1556,9 @@ function prunePaneMemory() {
 
 async function setActivePane(paneId) {
   if (!paneId || !currentState) return;
+  // Every caller is this person, on this page: a tap, the keyboard moving,
+  // a pane they added. It is the pane the on-screen keys act on from now.
+  paneChosenHere = paneId;
   if (currentState.activePaneId === paneId) { updateActiveClasses(); return; }
   currentState = { ...currentState, activePaneId: paneId };
   updateActiveClasses();

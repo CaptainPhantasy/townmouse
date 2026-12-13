@@ -157,6 +157,18 @@ async function tapKey(page, id) {
   await wait(80);
 }
 
+/** The middle of a key, for a gesture that is more than a tap. */
+async function keyPoint(page, id) {
+  const point = await page.evaluate((key) => {
+    const button = document.querySelector(`#inputDeck [data-key="${key}"]`);
+    if (!button) return null;
+    const r = button.getBoundingClientRect();
+    return { x: r.x + r.width / 2, y: r.y + r.height / 2, visible: r.height > 0 && r.width > 0 };
+  }, id);
+  assert(point && point.visible, `key ${id} is not on screen`);
+  return point;
+}
+
 async function focusTerminal(page) {
   const box = await page.evaluate(() => {
     const r = document.querySelector('#terminal').getBoundingClientRect();
@@ -367,7 +379,76 @@ async function openPage(browser, viewport, userAgent, { lateFontMs = 0 } = {}) {
       await wait(200);
     });
 
-    await check('phone: Copy shows the terminal text and copies it', async () => {
+    await check('phone: a swipe that starts on a key that repeats sends nothing; a tap sends one; a hold repeats', async () => {
+      const at = await keyPoint(phone, 'left');
+      await tapKey(phone, 'alt');
+      // A swipe up from the keys opens the command history. It is not a press.
+      const swiped = await sentAfter(phone, async () => {
+        await phone.touchscreen.touchStart(at.x, at.y);
+        for (const rise of [14, 34, 58, 84]) { await phone.touchscreen.touchMove(at.x, at.y - rise); await wait(16); }
+        await phone.touchscreen.touchEnd();
+        await wait(250);
+      });
+      assert.deepStrictEqual(swiped, [], `a swipe from the Left key sent ${JSON.stringify(swiped)}`);
+      const alt = await phone.evaluate(() => document.querySelector('#inputDeck [data-key="alt"]').getAttribute('aria-pressed'));
+      assert.strictEqual(alt, 'true', 'the swipe used Alt up');
+      const tray = await phone.evaluate(() => {
+        const element = document.querySelector('.t1-swipe-history-tray');
+        const open = Boolean(element && element.classList.contains('open'));
+        if (open) element.querySelector('.close-btn').click();
+        return open;
+      });
+      assert.strictEqual(tray, true, 'the swipe should still open the command history');
+      await wait(200);
+      const tapped = await sentAfter(phone, () => tapKey(phone, 'left'));
+      assert.deepStrictEqual(tapped, [`${ESC}[1;3D`], `one tap on Left, with Alt held, sent ${JSON.stringify(tapped)}`);
+      const held = await sentAfter(phone, async () => {
+        await phone.touchscreen.touchStart(at.x, at.y);
+        await wait(900);
+        await phone.touchscreen.touchEnd();
+        await wait(100);
+      });
+      assert(held.length >= 4, `holding Left for 0.9s sent ${held.length} keys`);
+      assert(held.every((bytes) => bytes === `${ESC}[D`), `the hold sent ${JSON.stringify(held.slice(0, 4))}`);
+      // Back to an empty line.
+      await phone.keyboard.down('Control'); await phone.keyboard.press('c'); await phone.keyboard.up('Control');
+      await wait(200);
+    });
+
+    await check('phone: what a tool sends for the person is not typing, so a held Ctrl leaves it alone', async () => {
+      await phone.keyboard.type('cat');
+      await phone.keyboard.press('Enter');
+      await wait(500);
+      await tapKey(phone, 'ctrl');
+      // The Paste in the Tools drawer, with one letter on the clipboard.
+      await phone.evaluate(() => { navigator.clipboard.readText = () => Promise.resolve('c'); });
+      try {
+        const tool = await sentAfter(phone, async () => {
+          await phone.evaluate(() => document.querySelector('button[title="Paste clipboard into terminal"]').click());
+          await wait(250);
+        });
+        assert.deepStrictEqual(tool, ['c'], `the Tools Paste sent ${JSON.stringify(tool)}`);
+        // Any other text a feature sends: a snippet, a line from the history.
+        const feature = await sentAfter(phone, () => phone.evaluate(() => window.__terminalOne.sendData('c')));
+        assert.deepStrictEqual(feature, ['c'], `text sent by a feature went out as ${JSON.stringify(feature)}`);
+        const ctrl = await phone.evaluate(() => document.querySelector('#inputDeck [data-key="ctrl"]').getAttribute('aria-pressed'));
+        assert.strictEqual(ctrl, 'true', 'Ctrl is still waiting for a key');
+      } finally {
+        await phone.evaluate(() => { delete navigator.clipboard.readText; });
+      }
+      const stop = await sentAfter(phone, () => phone.keyboard.type('c'));
+      assert.deepStrictEqual(stop, ['\x03'], 'the typed c is Ctrl+C, and it ends cat');
+      await wait(300);
+    });
+
+    await check('phone: Copy shows the terminal text and copies it, a wrapped line as one line', async () => {
+      // A line longer than the screen is wide: the terminal wraps it onto rows.
+      await phone.keyboard.type("printf 'w%.0s' {1..100}; echo END");
+      await phone.keyboard.press('Enter');
+      await phone.waitForFunction(() => /w{20}/.test(window.__terminalOne.text()) && /END/.test(window.__terminalOne.text()), { timeout: 8000 });
+      await wait(200);
+      const size = await phone.evaluate(() => window.__terminalOne.dimensions());
+      assert(size.cols < 100, `the terminal is ${size.cols} wide, so the line does not wrap here`);
       await phone.evaluate(() => navigator.clipboard.writeText('nothing yet'));
       await tapKey(phone, 'copy');
       await phone.waitForSelector('.input-deck-overlay .input-deck-text', { timeout: 3000 });
@@ -384,10 +465,13 @@ async function openPage(browser, viewport, userAgent, { lateFontMs = 0 } = {}) {
       assert(view.titleHeight <= 24, `the title wraps (${view.titleHeight}px)`);
       const shown = await phone.evaluate(() => document.querySelector('.input-deck-overlay .input-deck-text').textContent);
       assert(/^deck-42$/m.test(shown), 'the copy view should hold the shell output');
+      const pieces = (text) => JSON.stringify(text.split('\n').filter((line) => /^w+/.test(line)).map((line) => line.length));
+      assert(/^w{100}END$/m.test(shown), `the 103-character line is shown in pieces: ${pieces(shown)}`);
       await phone.evaluate(() => [...document.querySelectorAll('.input-deck-overlay button')].find((button) => button.textContent === 'Copy all').click());
       await phone.waitForFunction(() => !document.querySelector('.input-deck-overlay'), { timeout: 3000 });
       const clipboard = await phone.evaluate(() => navigator.clipboard.readText());
       assert(/^deck-42$/m.test(clipboard), 'the clipboard should hold the shell output');
+      assert(/^w{100}END$/m.test(clipboard), `the 103-character line was copied in pieces: ${pieces(clipboard)}`);
       assert((await layout(phone)).focused, 'the terminal gets the keyboard back when the view closes');
       await setKeyboard(phone, 336);
     });
@@ -745,6 +829,12 @@ async function openPage(browser, viewport, userAgent, { lateFontMs = 0 } = {}) {
       await paneActive(id);
       await wait(300);
     };
+    /** A tap on a pane's terminal: the pane is chosen and the keyboard goes to it. */
+    const ownerTypesIn = async (id) => {
+      await ownerSelects(id);
+      await panes.evaluate((paneId) => document.querySelector(`.pane[data-pane-id="${paneId}"] .xterm-helper-textarea`).focus(), id);
+      await wait(300);
+    };
     const agentBringsForward = async (id) => {
       const brought = await agent('POST', '/api/panes/active', { paneId: id });
       assert.strictEqual(brought.status, 200, `an agent may bring its own pane forward; the server answered ${brought.status}`);
@@ -755,7 +845,7 @@ async function openPage(browser, viewport, userAgent, { lateFontMs = 0 } = {}) {
     let theirs = null;
     let mine = null;
 
-    await check('panes, phone: a paste that arrives after an agent brought its own pane forward is not pasted into it', async () => {
+    await check('panes, phone: a paste that arrives after an agent brought its own pane forward still goes to the owner\'s pane', async () => {
       const before = await paneIds();
       theirs = (before.panes.find((pane) => pane.kind === 'terminal' && pane.createdBy === 'agent') || {}).id;
       assert(theirs, `the workspace should hold a terminal pane of the agents' own; it holds ${JSON.stringify(before.panes)}`);
@@ -776,13 +866,12 @@ async function openPage(browser, viewport, userAgent, { lateFontMs = 0 } = {}) {
       await agentBringsForward(theirs);
       await panes.evaluate(() => window.__releaseClipboard('CLIPBOARD-OF-THE-OWNER'));
       await wait(700);
-      const leaked = postedTo.filter((entry) => entry.data.includes('CLIPBOARD-OF-THE-OWNER'));
-      assert.deepStrictEqual(leaked.map((entry) => (entry.pane === theirs ? "the agent's pane" : 'another pane')), [], 'the clipboard was posted to a pane the owner did not choose');
-      const said = await paneNotice();
-      assert(/Nothing was pasted/.test(said), `the person should be told; the page said: ${JSON.stringify(said)}`);
+      const arrived = postedTo.filter((entry) => entry.data.includes('CLIPBOARD-OF-THE-OWNER'));
+      assert.deepStrictEqual(arrived.filter((entry) => entry.pane !== mine).map((entry) => (entry.pane === theirs ? "the agent's pane" : 'another pane')), [], 'the clipboard was posted to a pane the owner did not choose');
+      assert(arrived.length > 0, 'the agent must not be able to stop the paste either: it belongs in the pane the owner chose');
     });
 
-    await check('panes, phone: text waiting in the paste sheet is not sent to a pane an agent brought forward meanwhile', async () => {
+    await check('panes, phone: text waiting in the paste sheet goes to the owner\'s pane, whatever an agent brought forward meanwhile', async () => {
       assert(theirs && mine, 'the check before this one did not set the panes up');
       await ownerSelects(mine);
       await panes.evaluate(() => { navigator.clipboard.readText = () => Promise.reject(new Error('not allowed')); });
@@ -793,10 +882,9 @@ async function openPage(browser, viewport, userAgent, { lateFontMs = 0 } = {}) {
       postedTo.length = 0;
       await panes.evaluate(() => [...document.querySelectorAll('.input-deck-overlay button')].find((button) => button.textContent === 'Send to terminal').click());
       await wait(700);
-      const leaked = postedTo.filter((entry) => entry.data.includes('TEXT-IN-THE-SHEET'));
-      assert.deepStrictEqual(leaked.map((entry) => (entry.pane === theirs ? "the agent's pane" : 'another pane')), [], 'the text was posted to a pane the owner did not choose');
-      const said = await paneNotice();
-      assert(/Nothing was pasted/.test(said), `the person should be told; the page said: ${JSON.stringify(said)}`);
+      const arrived = postedTo.filter((entry) => entry.data.includes('TEXT-IN-THE-SHEET'));
+      assert.deepStrictEqual(arrived.filter((entry) => entry.pane !== mine).map((entry) => (entry.pane === theirs ? "the agent's pane" : 'another pane')), [], 'the text was posted to a pane the owner did not choose');
+      assert(arrived.length > 0, 'the text belongs in the pane the owner chose');
     });
 
     await check('panes, phone: left alone, Paste reaches the pane the owner chose and no other', async () => {
@@ -809,6 +897,60 @@ async function openPage(browser, viewport, userAgent, { lateFontMs = 0 } = {}) {
       const arrived = postedTo.filter((entry) => entry.data.includes('echo mine'));
       assert(arrived.length > 0, `the paste did not arrive; posted ${JSON.stringify(postedTo)}`);
       assert(arrived.every((entry) => entry.pane === mine), 'the paste went to a pane other than the one chosen');
+    });
+
+    await check('panes, phone: the keys and Paste stay with the terminal that has the keyboard when an agent brings its own pane forward', async () => {
+      assert(theirs && mine, 'an earlier check did not set the panes up');
+      await ownerTypesIn(mine);
+      // The agent moves the outline first. The owner's keyboard has not moved.
+      await agentBringsForward(theirs);
+      await wait(300);
+      const where = await panes.evaluate(() => document.activeElement?.closest('.pane')?.dataset.paneId || null);
+      assert.strictEqual(where, mine, 'the keyboard should still be in the owner\'s pane');
+      postedTo.length = 0;
+      await paneTap('f5');
+      await wait(400);
+      assert(postedTo.length > 0, 'the F5 key posted nothing');
+      assert.deepStrictEqual([...new Set(postedTo.map((entry) => (entry.pane === mine ? 'mine' : entry.pane === theirs ? "the agent's" : 'another')))], ['mine'], 'an on-screen key went to a pane other than the one with the keyboard');
+      await panes.evaluate(() => { navigator.clipboard.readText = () => Promise.resolve('echo only-mine'); });
+      postedTo.length = 0;
+      await paneTap('paste');
+      await wait(700);
+      const arrived = postedTo.filter((entry) => entry.data.includes('echo only-mine'));
+      assert(arrived.length > 0, `the paste did not arrive; posted ${JSON.stringify(postedTo)}`);
+      assert.deepStrictEqual(arrived.filter((entry) => entry.pane !== mine).map((entry) => (entry.pane === theirs ? "the agent's pane" : 'another pane')), [], 'the clipboard was pasted into a pane the owner was not typing in');
+      // A clean line again.
+      await panes.keyboard.down('Control'); await panes.keyboard.press('c'); await panes.keyboard.up('Control');
+      await wait(300);
+    });
+
+    await check('panes, phone: a paste asked for one pane is dropped if the owner has moved to another by the time it arrives', async () => {
+      assert(theirs && mine, 'an earlier check did not set the panes up');
+      await ownerTypesIn(mine);
+      await holdClipboard(panes);
+      postedTo.length = 0;
+      await paneTap('paste');
+      await clipboardAsked(panes);
+      await ownerTypesIn(theirs);
+      await panes.evaluate(() => window.__releaseClipboard('MEANT-FOR-THE-FIRST-PANE'));
+      await wait(700);
+      const arrived = postedTo.filter((entry) => entry.data.includes('MEANT-FOR-THE-FIRST-PANE'));
+      assert.deepStrictEqual(arrived, [], 'text meant for one pane was pasted after the owner moved on');
+      const said = await paneNotice();
+      assert(/Nothing was pasted/.test(said), `the person should be told; the page said: ${JSON.stringify(said)}`);
+    });
+
+    await check('panes, phone: a long line that wrapped is copied as one line', async () => {
+      assert(mine, 'an earlier check did not set the panes up');
+      await ownerTypesIn(mine);
+      await panes.keyboard.type("printf 'w%.0s' {1..100}; echo END");
+      await panes.keyboard.press('Enter');
+      await wait(1500);
+      await paneTap('copy');
+      await panes.waitForSelector('.input-deck-overlay .input-deck-text', { timeout: 4000 });
+      const shown = await panes.evaluate(() => document.querySelector('.input-deck-overlay .input-deck-text').textContent);
+      await panes.evaluate(() => [...document.querySelectorAll('.input-deck-overlay button')].find((button) => button.textContent === 'Close').click());
+      assert(/^w{100}END$/m.test(shown), `the 103-character line came back in pieces: ${JSON.stringify(shown.split('\n').filter((line) => /^w+/.test(line)).map((line) => line.length))}`);
     });
 
     // ── Pane workspace, a narrow window on a desktop ─────────────────────────

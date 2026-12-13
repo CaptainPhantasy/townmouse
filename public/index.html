@@ -451,7 +451,7 @@
   import { FitAddon } from '/node_modules/@xterm/addon-fit/lib/addon-fit.mjs';
  import { WebLinksAddon } from '/node_modules/@xterm/addon-web-links/lib/addon-web-links.mjs';
  import { InputGuard, bindInputGuard } from './input-guard.mjs';
-import { createInputDeck, trackViewport, watchPaste } from './input-deck.mjs';
+import { createInputDeck, trackViewport, watchPaste, bufferText } from './input-deck.mjs';
 
   // ── Theme catalog ─────────────────────────────────────────────────────────
   // Stable preference keys map to calm studio palettes. Existing saved choices
@@ -824,16 +824,34 @@ import { createInputDeck, trackViewport, watchPaste } from './input-deck.mjs';
   // ── On-screen keys ───────────────────────────────────────────────────────
   // The deck owns the keys, their modifiers, paste, copy and custom keys. This
   // page tells it how to reach the shell and the terminal on screen.
+  // A line that wrapped onto several rows comes back as one line.
   function terminalText() {
-   if (!term) return '';
-   const buffer = term.buffer.active;
-   const lines = [];
-   for (let i = 0; i < buffer.length; i += 1) {
-    const line = buffer.getLine(i);
-    lines.push(line ? line.translateToString(true) : '');
+   return term ? bufferText(term.buffer.active) : '';
+  }
+
+  // Paste is not instant: the clipboard may ask the person first, and the
+  // paste sheet stays open as long as they like. The shell is chosen when
+  // they ask: this connection, to this shell. An agent may show one of its
+  // own shells at any moment, which opens a new connection; a paste asked
+  // for before that is not typed into the shell that replaced it.
+  let pastingNow = false; // the page itself is pasting: that text is not typing
+  function pasteTargetNow() {
+   return viewerState === 'live' && ws ? { socket: ws, session: currentSessionId } : null;
+  }
+  function pasteInto(text, chosen) {
+   if (!chosen) {
+    __showToast('No terminal was connected to paste into. Nothing was pasted.', 'warn');
+    return false;
    }
-   while (lines.length && !lines[lines.length - 1].trim()) lines.pop();
-   return lines.join('\n');
+   if (chosen.socket !== ws || chosen.session !== currentSessionId || viewerState !== 'live') {
+    __showToast('The terminal changed before the paste arrived. Nothing was pasted.', 'warn');
+    return false;
+   }
+   pastingNow = true;
+   try {
+    if (term) term.paste(text); else if (sendInputFn) sendInputFn(text);
+   } finally { pastingNow = false; }
+   return true;
   }
 
   function buildKeyBars() {
@@ -847,20 +865,8 @@ import { createInputDeck, trackViewport, watchPaste } from './input-deck.mjs';
     focus: () => { try { term?.focus(); } catch (_) { /* no terminal */ } },
     blur: () => { try { term?.blur(); } catch (_) { /* no terminal */ } },
     isFocused: () => Boolean(term && term.textarea && document.activeElement === term.textarea),
-    // Paste is not instant: the clipboard may ask the person first, and the
-    // paste sheet stays open as long as they like. The shell is chosen when
-    // they ask: this connection, to this shell. An agent may show one of its
-    // own shells at any moment, which opens a new connection; a paste asked
-    // for before that is not typed into the shell that replaced it.
-    pasteTarget: () => (viewerState === 'live' && ws ? { socket: ws, session: currentSessionId } : null),
-    paste: (text, chosen) => {
-     if (!chosen || chosen.socket !== ws || chosen.session !== currentSessionId || viewerState !== 'live') {
-      __showToast('The terminal changed before the paste arrived. Nothing was pasted.', 'warn');
-      return false;
-     }
-     if (term) term.paste(text); else if (sendInputFn) sendInputFn(text);
-     return true;
-    },
+    pasteTarget: pasteTargetNow,
+    paste: pasteInto,
     getSelection: () => (term && term.hasSelection() ? term.getSelection() : ''),
     getText: terminalText,
     modes: () => ({ applicationCursor: Boolean(term?.modes?.applicationCursorKeysMode) }),
@@ -1063,11 +1069,14 @@ import { createInputDeck, trackViewport, watchPaste } from './input-deck.mjs';
    }
   }
   // Ctrl, Alt and Shift held on the deck apply to what the keyboard types
-  // next, exactly as they would on a real keyboard. They apply to what arrived
-  // whole. The new end of a dictated phrase that the guard cut from a longer
-  // update ("cats" after "cat" is sent as "s") is not a key.
+  // next, exactly as they would on a real keyboard. They apply to what the
+  // person typed, and to nothing else: not to text a tool sends for them (a
+  // snippet, a line from the history: the guard calls that 'direct'), not to a
+  // paste, and not to the new end of a dictated phrase that the guard cut
+  // from a longer update ("cats" after "cat" is sent as "s").
+  const typedByHand = (info) => info.whole && info.source !== 'direct' && info.source !== 'paste' && !pastingNow;
   const guard = new InputGuard({
-   send: (data, info) => sendInput(deck && info.whole ? deck.transformTyped(data) : data),
+   send: (data, info) => sendInput(deck && typedByHand(info) ? deck.transformTyped(data) : data),
    identicalDedupeMs: 500
   });
   // Expose the sender to the on-screen key bar (outside this closure).
@@ -1972,6 +1981,10 @@ import { createInputDeck, trackViewport, watchPaste } from './input-deck.mjs';
     // can gate per-device (desktop-palette, haptic-keys, split-view, etc.).
     get device() { return document.body.dataset.device || detectDevice(); },
     sendData: (data) => { if (sendInputFn) sendInputFn(data); },
+    // Paste for the person. Take pasteTarget() when they ask, before waiting
+    // on the clipboard; paste() refuses if the terminal has changed since.
+    pasteTarget: () => pasteTargetNow(),
+    paste: (text, target) => pasteInto(text, target),
     fit: () => scheduleFit(),
     // The on-screen keys, and a way for a feature to add one of its own.
     get deck() { return deck; },

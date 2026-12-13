@@ -176,6 +176,30 @@ let pasteInFlight = null;
 const pasting = () => Boolean(pasteInFlight && pasteInFlight.eventPhase !== 0);
 
 /**
+ * The text in a terminal, as the program wrote it. A long line the terminal
+ * wrapped onto several rows comes back as one line, so a copied address or
+ * command is whole. xterm marks a row that continues the one above; such rows
+ * are joined with nothing between them. A space the program wrote at the edge
+ * is kept (it is a written cell); only cells never written are dropped.
+ *
+ * @param {{length:number, getLine:(index:number)=>({isWrapped:boolean, translateToString:(trimRight?:boolean)=>string}|undefined)}} buffer
+ *   an xterm buffer, for example term.buffer.active
+ * @returns {string} the lines, joined with newlines, without blank lines at the end
+ */
+export function bufferText(buffer) {
+  if (!buffer || typeof buffer.getLine !== 'function') return '';
+  const lines = [];
+  for (let index = 0; index < buffer.length; index += 1) {
+    const row = buffer.getLine(index);
+    const text = row ? row.translateToString(true) : '';
+    if (row && row.isWrapped && lines.length) lines[lines.length - 1] += text;
+    else lines.push(text);
+  }
+  while (lines.length && !lines[lines.length - 1].trim()) lines.pop();
+  return lines.join('\n');
+}
+
+/**
  * Tell the deck when a terminal is being pasted into by the browser itself.
  * @param {Element} element  the terminal's element
  * @returns {() => void} stops watching
@@ -483,6 +507,11 @@ const STORE_EXPANDED = 'townmouse.deck.expanded';
 const STORE_EXPANDED_AWAY = 'townmouse.deck.expanded.away';
 const STORE_PAGE = 'townmouse.deck.page';
 const STORE_CUSTOM = 'townmouse.deck.custom';
+// A key that repeats: how long a finger must rest on it before that counts as
+// holding it, how far it may wander and still be pressing, when the repeats
+// begin (counted from the touch) and how fast they come.
+const HOLD_AFTER = 180;
+const PRESS_SLOP = 10;
 const REPEAT_DELAY = 380;
 const REPEAT_EVERY = 70;
 const COPY_VIEW_LINES = 2000;
@@ -995,41 +1024,68 @@ export function createInputDeck(host) {
   // scrolling of the key pages is left alone: it happens before mousedown.
   listen(root, 'mousedown', (event) => { event.preventDefault(); });
 
+  // Keys that repeat (Backspace, the arrows) act once for a tap and keep
+  // going while held. Which it is cannot be known when the finger lands: it
+  // may be the start of a swipe, and a swipe up from the keys opens the
+  // command history. So the key waits. It acts when the finger lifts where it
+  // landed, or once it has rested there long enough to be a hold. A finger
+  // that travels was never pressing the key: nothing is sent, and a held
+  // modifier is not used up.
   let repeatTimer = 0;
   let repeatKey = null;
+  let pressing = null; // { key, x, y, pointer, acted }: a key that repeats, under a finger
   const stopRepeat = () => {
     if (repeatTimer) { win.clearTimeout(repeatTimer); repeatTimer = 0; }
     repeatKey = null;
+  };
+  const tick = () => {
+    if (!repeatKey) return;
+    const held = modifiers.active();
+    emit(repeatKey.key ? encodeKey(repeatKey.key, held, typeof host.modes === 'function' ? host.modes() || {} : {}) : '');
+    repeatTimer = win.setTimeout(tick, REPEAT_EVERY);
+  };
+  const holdBegins = () => {
+    if (!pressing || pressing.acted) return;
+    pressing.acted = true;
+    press(pressing.key);
+    repeatKey = pressing.key;
+    repeatTimer = win.setTimeout(tick, REPEAT_DELAY - HOLD_AFTER);
+  };
+  const liftKeys = () => {
+    root.querySelectorAll('.deck-key.is-down').forEach((button) => button.classList.remove('is-down'));
+  };
+  const abandonPress = () => {
+    pressing = null;
+    stopRepeat();
+    liftKeys();
   };
   listen(root, 'pointerdown', (event) => {
     const button = event.target.closest?.('.deck-key');
     if (!button || !root.contains(button)) return;
     button.classList.add('is-down');
     if (!button.dataset.repeat || button.closest('.deck-tape')) return;
-    // Keys that repeat act on the way down and keep going while held.
     const key = keyFor(button.dataset.key);
     if (!key) return;
-    press(key);
-    repeatKey = key;
-    const tick = () => {
-      if (!repeatKey) return;
-      const held = modifiers.active();
-      emit(repeatKey.key ? encodeKey(repeatKey.key, held, typeof host.modes === 'function' ? host.modes() || {} : {}) : '');
-      repeatTimer = win.setTimeout(tick, REPEAT_EVERY);
-    };
-    repeatTimer = win.setTimeout(tick, REPEAT_DELAY);
-  });
-  const release = () => {
     stopRepeat();
-    root.querySelectorAll('.deck-key.is-down').forEach((button) => button.classList.remove('is-down'));
-  };
-  listen(win, 'pointerup', release);
-  listen(win, 'pointercancel', release);
-  listen(win, 'blur', release);
+    pressing = { key, x: event.clientX, y: event.clientY, pointer: event.pointerId, acted: false };
+    repeatTimer = win.setTimeout(holdBegins, HOLD_AFTER);
+  });
+  listen(win, 'pointermove', (event) => {
+    if (!pressing || event.pointerId !== pressing.pointer) return;
+    if (Math.hypot(event.clientX - pressing.x, event.clientY - pressing.y) <= PRESS_SLOP) return;
+    abandonPress(); // a swipe, not a press
+  });
+  listen(win, 'pointerup', (event) => {
+    const tapped = pressing && !pressing.acted && event.pointerId === pressing.pointer ? pressing.key : null;
+    abandonPress();
+    if (tapped) press(tapped); // lifted where it landed: one press
+  });
+  listen(win, 'pointercancel', abandonPress);
+  listen(win, 'blur', abandonPress);
   listen(root, 'click', (event) => {
     const button = event.target.closest?.('.deck-key');
     if (!button || !root.contains(button)) return;
-    // A key that repeats already acted when the finger came down. Its click
+    // A key that repeats is handled by the pointer that pressed it. Its click
     // counts only when no pointer made it (a switch, a screen reader, a test).
     if (button.dataset.repeat && !button.closest('.deck-tape') && event.detail > 0) return;
     const key = keyFor(button.dataset.key);

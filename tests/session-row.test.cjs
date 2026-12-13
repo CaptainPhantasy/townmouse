@@ -191,17 +191,9 @@ async function until(predicate, message, timeoutMs = 8000) {
     })(),
     text: window.__terminalOne.text()
   }));
-  // On a phone the chrome folds away after seven seconds without a touch. A
-  // person's first tap brings it back; so does the test's.
-  const wake = async (page) => {
-    if (!(await page.evaluate(() => document.body.classList.contains('chrome-idle')))) return;
-    const box = await page.$eval('.terminal-container', (element) => {
-      const rect = element.getBoundingClientRect();
-      return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
-    });
-    await page.touchscreen.tap(box.x, box.y);
-    await page.waitForFunction(() => !document.body.classList.contains('chrome-idle'), { timeout: 5000 });
-  };
+  // The page no longer folds its chrome away on a timer, so there is nothing
+  // to wake. Kept as a no-op so the journeys below read the same.
+  const wake = async () => {};
   const waitConnected = (page) => page.waitForFunction(() => document.querySelector('#status').classList.contains('connected'), { timeout: 15000 });
   const waitSelected = (page, id) => page.waitForFunction((sessionId) => {
     const chip = document.querySelector(`.t1session-chip[data-session-id="${sessionId}"] .t1session-tab`);

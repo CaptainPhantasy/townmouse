@@ -24,7 +24,7 @@ so the two products run side by side on one machine.
 
 ## What it does (Or: Fewer tabs, more work)
 
-- **Terminal.** A real PTY with your shell, the key bar, themes, and the
+- **Terminal.** A real PTY with your shell, on-screen keys for touch screens, themes, and the
   existing terminal feature modules. Every shell you open is a session with a
   chip in the top row: click a chip to go back to that shell, close it from its
   chip or from the Sessions list, and give it a name in the list. A shell keeps
@@ -51,10 +51,11 @@ so the two products run side by side on one machine.
   own panes and on the owner's panes the owner has granted. The single-browser
   view keeps its bearer-token path for compatibility.
 - **Three layouts.** Desktop sidebar, tablet rail, phone bottom navigation. The
-  phone shows one task surface at a time; its key bar collapses to one row and
-  expands on demand. After seven seconds without a touch, the phone chrome drops
-  away except the bottom navigation. The next touch wakes it. No mystery meat
-  chrome.
+  phone shows one task surface at a time. On a touch screen the terminal has
+  its own keys: Esc, Tab, arrows, real Ctrl, Alt and Shift that also apply to
+  what you type, twenty Ctrl chords, F1 to F12, paste, copy, and keys you
+  define. With the keyboard up, the terminal and its keys fill the part of the
+  screen you can see. Nothing rearranges itself on a timer.
 - **Installable.** Add it to the home screen on iPad or iPhone. The shell and
   workspace load from the local server. Offline coverage is the shell only; live
   PTYs and browser pages still need the server.
@@ -66,9 +67,9 @@ so the two products run side by side on one machine.
 ![Phone layout](docs/screenshots/phone-393x852.png)
 
 Desktop keeps a persistent sidebar and runs terminal and browser side by side;
-tablet replaces it with a labeled rail and stacks the surfaces over an
-always-visible key bar; phone uses bottom navigation for one surface at a time
-and folds the key bar into a compact row.
+tablet replaces it with a labeled rail and stacks the surfaces over the
+on-screen keys; phone uses bottom navigation for one surface at a time, with
+ten keys across above it.
 
 ## Requirements (Or: The parts you actually need)
 

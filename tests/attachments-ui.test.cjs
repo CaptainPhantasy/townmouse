@@ -183,7 +183,7 @@ async function dispatchFile(page, selector, name, type, eventName) {
     assert(paneNotice.copyUrl.includes('/attachments/'), 'pane notice should carry a copyable URL');
 
     const targets = await page.evaluate(() => {
-      const selectors = ['.pane-close', '.bar-button', '.pane-key'];
+      const selectors = ['.pane-close', '.bar-button'];
       return selectors.flatMap((selector) => Array.from(document.querySelectorAll(selector)))
         .filter((element) => element.offsetParent !== null)
         .map((element) => {
@@ -241,27 +241,28 @@ async function dispatchFile(page, selector, name, type, eventName) {
     assert.strictEqual(fontAfter.size, fontAfter.stored, 'pane font override should persist and apply');
     await page.evaluate(() => document.querySelector('#menu-dialog [data-close]').click());
 
+    // A terminal pane's keys are the input deck: ten across a phone, the same
+    // width as the phone keyboard's own keys, and a full 44px tall.
     const keybar = await page.evaluate(() => {
-      const bar = document.querySelector('#pane-keybar');
-      const keys = Array.from(document.querySelectorAll('#pane-keybar .pane-key'));
+      const bar = document.querySelector('#pane-deck');
+      const keys = Array.from(document.querySelectorAll('#pane-deck .deck-row-primary .deck-key'));
       return {
         hidden: bar.hidden,
         visible: Boolean(bar.offsetParent !== null && bar.getBoundingClientRect().height > 0),
         keys: keys.map((key) => {
           const rect = key.getBoundingClientRect();
-          return { label: key.textContent, width: rect.width, height: rect.height };
+          return { label: key.dataset.key, width: rect.width, height: rect.height };
         })
       };
     });
-    assert(!keybar.hidden && keybar.visible, 'pane key bar should be visible at 393x852');
-    assert(keybar.keys.length >= 10, `pane key bar is missing keys: ${JSON.stringify(keybar.keys)}`);
+    assert(!keybar.hidden && keybar.visible, 'pane keys should be visible at 393x852');
+    assert.strictEqual(keybar.keys.length, 10, `pane keys: ${JSON.stringify(keybar.keys)}`);
     for (const key of keybar.keys) {
-      assert(key.width >= 44 && key.height >= 44, `key ${key.label} is below 44x44 (${key.width}x${key.height})`);
+      assert(key.width >= 34 && key.height >= 44, `key ${key.label} is below 34x44 (${key.width}x${key.height})`);
     }
 
     await page.evaluate(() => {
-      document.querySelector('#pane-keybar [data-mod="ctrl"]').click();
-      document.querySelector('#pane-keybar [data-key="c"]').click();
+      document.querySelector('#pane-deck [data-key="ctrl-c"]').click();
     });
     let ctrlC = false;
     for (let i = 0; i < 60 && !ctrlC; i++) {
@@ -269,7 +270,7 @@ async function dispatchFile(page, selector, name, type, eventName) {
         (body && typeof body.raw === 'string' && body.raw.includes('\\u0003')));
       if (!ctrlC) await wait(50);
     }
-    assert(ctrlC, `Ctrl+C from the pane key bar did not reach the PTY: ${JSON.stringify(paneInputs)}`);
+    assert(ctrlC, `Ctrl+C from the pane keys did not reach the PTY: ${JSON.stringify(paneInputs)}`);
 
     // Bare Ctrl+C must still interrupt when text is selected.
     const beforeSelectionCtrlC = paneInputs.length;

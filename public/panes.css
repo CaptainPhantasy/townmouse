@@ -1215,9 +1215,26 @@ button { cursor: pointer; }
 
 .browser-image:focus-visible { outline: 2px solid var(--mint); outline-offset: -2px; }
 
-@media (max-width: 699px) {
-  body.keyboard-open .panes-app { bottom: var(--keyboard-inset, 0px); }
+/* Software keyboard. A phone or tablet leaves the page its full height under
+   the keyboard and shows only part of it, and iOS may also slide that part
+   down the page. Keep the app inside what can be seen (input-deck.mjs measures
+   --vv-top and --keyboard-inset). */
+body.keyboard-open .panes-app {
+  top: var(--vv-top, 0px);
+  bottom: var(--keyboard-inset, 0px);
 }
+
+/* Typing mode: the keyboard is up, the screen left over is short and a
+   terminal pane has the keyboard. The tab strip and the workspace bar give
+   their room to the terminal; the keyboard key on the deck brings them back. */
+body.typing-mode .panes-app:has(.terminal-host :focus) .tabstrip,
+body.typing-mode .panes-app:has(.terminal-host :focus) .pane-bar { display: none !important; }
+/* With one pane on screen there is nothing to tell apart, so its title row
+   goes too. */
+body.typing-mode .panes-app:has(.terminal-host :focus) .pane-grid[data-count="1"] .pane-header { display: none; }
+/* The home indicator is under the keyboard, so the deck needs no room for it. */
+.pane-deck[hidden] { display: none !important; }
+.pane-deck.input-deck { padding-bottom: var(--deck-gap); }
 
 .pane[data-created-by="agent"] .pane-kind::after { content: ' · agent'; color: #e9d6a1; }
 .tabstrip-tab.agent-tab::after { content: ' agent'; color: #e9d6a1; font-size: 9px; text-transform: uppercase; letter-spacing: 0.04em; }

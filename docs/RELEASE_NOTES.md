@@ -60,6 +60,18 @@ That is the pitch. The rest is details.
 
 ---
 
+## 0.6.0 — The keyboard stops eating the terminal (2026-12-12)
+
+On a phone the keyboard covered the terminal, and there was no way to send a Ctrl chord, a function key, a paste or a copy. This release is about typing into a terminal on glass:
+
+- **You can see what you type.** With the keyboard up, the terminal and its keys fill exactly the part of the screen that is visible, and stay there when iOS slides the page. The header and navigation step aside while you type and come back when you put the keyboard away.
+- **Real modifier keys.** Ctrl, Alt and Shift sit above the keyboard and apply to the next thing you type, or lock with a second tap. Ctrl then `c` is Ctrl+C, on any touch screen.
+- **Everything a developer reaches for**, one swipe away: paste, copy, Home, End, PgUp, PgDn, twenty Ctrl chords, F1 to F12, the symbols a phone keyboard hides, and keys you define yourself.
+- **The same keys everywhere.** One module serves the terminal page and the pane workspace, on iPhone, iPad and Android alike; a phone is ten keys across and a tablet takes more.
+- **Nothing moves on a timer.** The seven-second collapse of the phone chrome is gone. It resized the terminal under whatever was running in it.
+
+Read the limit before trusting the first point: it is proven in headless Chrome with a simulated keyboard, and not yet on a physical phone or tablet.
+
 ## 0.5.0 — A real browser, with its own keys to the house (2026-12-12)
 
 - **The browser is Chrome, not a stand-in.** Panes drive an installed Chrome against a profile of their own, in a window a person can watch, sign in to, or take the mouse in. The headless download used before was flagged on sight. An installed Chrome, Chromium, Edge or Brave is used first; `TOWNMOUSE_CHROME_APP` names the application and `TOWNMOUSE_CHROME_PROFILE` the profile.
@@ -108,7 +120,7 @@ A patch release for two boundaries found after 0.2.0 was tagged:
 
 Townmouse was seeded on 2026-11-14 from TerminalOne commit `dd0cbde6` ("Preserve recovered TerminalOne glass browser workspace"), originally branch `dot/recover-terminalone-20261114`. The engine stays the canonical simple PTY. The browser workspace, agent browser, view/control grants, and workspace interface live here; they do not go upstream into TerminalOne.
 
-Product version: 0.5.0, released 2026-12-12.
+Product version: 0.6.0, released 2026-12-12.
 
 ---
 
@@ -209,7 +221,7 @@ Townmouse is AGPL-3.0-only. If you run this software, or a modified version of i
 │  DOCUMENT METADATA                                        │
 ├──────────────────────────────────────────────────────────┤
 │  Classification:   Pre-Release Notes                      │
-│  Product:          Townmouse 0.5.0 (2026-12-12)           │
+│  Product:          Townmouse 0.6.0 (2026-12-12)           │
 │  Engine:           TerminalOne v1.0.0 (2026-06-22)        │
 │  Cat Supervision:  Bella Approved (keyboard walked on)    │
 │  Bowser Status:    Monitoring routers, sitting on tabs    │

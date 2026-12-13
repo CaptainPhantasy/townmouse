@@ -1,0 +1,329 @@
+/*
+ * Input deck — keys for touch screens, and the sheets it opens (paste, copy,
+ * your keys). Loaded by every page that mounts public/input-deck.mjs.
+ *
+ * The deck sits where the system keyboard sits, so it borrows that keyboard's
+ * manner: a neutral tray, light keys in a light scheme and dark keys in a dark
+ * one, one accent for a held modifier. A host may override the --deck-* tokens.
+ *
+ * Motions (four, all optional under reduced motion):
+ *   1. key release      background settles back        180ms ease-out
+ *   2. modifier state   fill and text colour change    180ms ease-out
+ *   3. page indicator   current dot widens             200ms cubic-bezier(.2,.8,.2,1)
+ *   4. sheet arrival    fade and 6px rise              220ms cubic-bezier(.2,.8,.2,1)
+ * A press itself is immediate: a key that waits to look pressed feels broken.
+ */
+
+.input-deck,
+.input-deck-overlay {
+  --deck-tray: #d0d4db;
+  --deck-key: #ffffff;
+  --deck-key-quiet: #aeb4bf;
+  --deck-key-down: #8f97a5;
+  --deck-fg: #14171b;
+  --deck-muted: #4a5361;
+  --deck-accent: #175cbb;
+  --deck-accent-fg: #ffffff;
+  --deck-edge: rgba(0, 0, 0, 0.3);
+  --deck-surface: #f6f7f9;
+  --deck-surface-line: #c3c9d3;
+  --deck-key-height: 44px;
+  --deck-gap: 4px;
+  --deck-ease: cubic-bezier(.2, .8, .2, 1);
+}
+
+@media (prefers-color-scheme: dark) {
+  .input-deck,
+  .input-deck-overlay {
+    --deck-tray: #1b1d21;
+    --deck-key: #4a4e56;
+    --deck-key-quiet: #2e3137;
+    --deck-key-down: #6b717c;
+    --deck-fg: #f4f6f8;
+    --deck-muted: #b4bbc6;
+    --deck-accent: #8ab4ff;
+    --deck-accent-fg: #0a0d12;
+    --deck-edge: rgba(0, 0, 0, 0.55);
+    --deck-surface: #14171b;
+    --deck-surface-line: #3a3f48;
+  }
+}
+
+/* A page that is always dark (or always light) says so, and the deck follows
+   the page instead of the device: createInputDeck({ scheme: 'dark' }). */
+.input-deck[data-scheme="dark"],
+.input-deck-overlay[data-scheme="dark"] {
+  --deck-tray: #1b1d21;
+  --deck-key: #4a4e56;
+  --deck-key-quiet: #2e3137;
+  --deck-key-down: #6b717c;
+  --deck-fg: #f4f6f8;
+  --deck-muted: #b4bbc6;
+  --deck-accent: #8ab4ff;
+  --deck-accent-fg: #0a0d12;
+  --deck-edge: rgba(0, 0, 0, 0.55);
+  --deck-surface: #14171b;
+  --deck-surface-line: #3a3f48;
+}
+.input-deck[data-scheme="light"],
+.input-deck-overlay[data-scheme="light"] {
+  --deck-tray: #d0d4db;
+  --deck-key: #ffffff;
+  --deck-key-quiet: #aeb4bf;
+  --deck-key-down: #8f97a5;
+  --deck-fg: #14171b;
+  --deck-muted: #4a5361;
+  --deck-accent: #175cbb;
+  --deck-accent-fg: #ffffff;
+  --deck-edge: rgba(0, 0, 0, 0.3);
+  --deck-surface: #f6f7f9;
+  --deck-surface-line: #c3c9d3;
+}
+
+/* ── The tray ─────────────────────────────────────────────────────────────── */
+
+.input-deck {
+  display: none;
+  flex: 0 0 auto;
+  flex-direction: column;
+  gap: var(--deck-gap);
+  box-sizing: border-box;
+  width: 100%;
+  padding: var(--deck-gap) var(--deck-gap) calc(var(--deck-gap) + env(safe-area-inset-bottom, 0px));
+  background: var(--deck-tray);
+  color: var(--deck-fg);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", sans-serif;
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+  touch-action: manipulation;
+}
+
+/* Keys are for screens you touch. A mouse and a real keyboard need none. */
+@media (pointer: coarse), (max-width: 699px) {
+  .input-deck { display: flex; }
+}
+
+/* With the system keyboard up, the home indicator is under it. */
+.input-deck.is-keyboard-open { padding-bottom: var(--deck-gap); }
+
+.input-deck .deck-row {
+  display: grid;
+  grid-template-columns: repeat(var(--deck-columns, 10), minmax(0, 1fr));
+  gap: var(--deck-gap);
+}
+
+.input-deck .deck-key {
+  box-sizing: border-box;
+  min-width: 0;
+  height: var(--deck-key-height);
+  margin: 0;
+  padding: 0 2px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: 6px;
+  background: var(--deck-key);
+  color: var(--deck-fg);
+  box-shadow: 0 1px 0 var(--deck-edge);
+  font: 600 13px/1 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", sans-serif;
+  letter-spacing: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  -webkit-tap-highlight-color: transparent;
+  touch-action: manipulation;
+  cursor: pointer;
+  transition: background-color 180ms ease-out, color 180ms ease-out;
+}
+.input-deck .deck-key.is-modifier,
+.input-deck .deck-key.is-action { background: var(--deck-key-quiet); }
+.input-deck .deck-key.is-chord { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-weight: 600; }
+.input-deck .deck-key.is-arrow { font-size: 18px; font-weight: 500; }
+.input-deck .deck-key.is-custom { font-weight: 500; text-overflow: ellipsis; display: block; line-height: var(--deck-key-height); }
+.input-deck .deck-key svg { display: block; }
+
+/* The two controls at the end of row one show when they are on. */
+.input-deck .deck-key.is-action.is-on { color: var(--deck-accent); }
+/* Ten keys across a phone leaves 35px a key: longer words step down a size. */
+.input-deck.is-compact .deck-key { font-size: 12px; letter-spacing: -0.01em; padding: 0; }
+.input-deck.is-compact .deck-key.is-chord { font-size: 12.5px; letter-spacing: 0; }
+.input-deck.is-compact .deck-key.is-arrow { font-size: 18px; letter-spacing: 0; }
+
+/* Pressed: at once, no easing in. */
+.input-deck .deck-key.is-down { background: var(--deck-key-down); transition: none; }
+
+/* A modifier held for the next key, and one locked on. */
+.input-deck .deck-key.is-armed,
+.input-deck .deck-key.is-locked { background: var(--deck-accent); color: var(--deck-accent-fg); }
+.input-deck .deck-key.is-locked { box-shadow: inset 0 -3px 0 var(--deck-accent-fg), 0 1px 0 var(--deck-edge); }
+
+.input-deck .deck-key:focus-visible { outline: 2px solid var(--deck-accent); outline-offset: 1px; }
+
+/* ── Row two: one strip of keys, swiped sideways ──────────────────────────── */
+
+.input-deck .deck-tape,
+.input-deck .deck-dots { display: none; }
+.input-deck.is-expanded .deck-tape {
+  display: grid;
+  grid-auto-flow: column;
+  /* The same column width as row one, so the two rows line up. */
+  grid-auto-columns: calc((100% - (var(--deck-columns, 10) - 1) * var(--deck-gap)) / var(--deck-columns, 10));
+  gap: var(--deck-gap);
+  overflow-x: auto;
+  overflow-y: hidden;
+  scroll-snap-type: x mandatory;
+  overscroll-behavior-x: contain;
+  scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
+  /* room for each key's 1px edge, which the scroller would otherwise clip */
+  padding-bottom: 1px;
+}
+.input-deck .deck-tape::-webkit-scrollbar { display: none; }
+.input-deck .deck-tape .is-group-start { scroll-snap-align: start; }
+.input-deck.is-expanded .deck-dots {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 4px;
+  height: 3px;
+}
+.input-deck .deck-dots i {
+  display: block;
+  width: 3px;
+  height: 3px;
+  border-radius: 2px;
+  background: var(--deck-muted);
+  opacity: .4;
+  transition: width 200ms var(--deck-ease), opacity 200ms var(--deck-ease);
+}
+.input-deck .deck-dots i.is-current { width: 12px; opacity: 1; }
+
+/* ── Row three: only while the system keyboard is away ────────────────────── */
+
+.input-deck.is-keyboard-open .deck-row-closed { display: none; }
+/* A real keyboard already has Enter and Space. */
+body.hw-keyboard .input-deck .deck-row-closed { display: none; }
+
+/* ── Sheets: paste field, copy view, your keys ────────────────────────────── */
+
+.input-deck-overlay {
+  position: fixed;
+  left: 0;
+  right: 0;
+  top: var(--vv-top, 0px);
+  height: var(--vv-height, 100dvh);
+  z-index: 2000;
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+  padding-top: env(safe-area-inset-top, 0px);
+  background: var(--deck-surface);
+  color: var(--deck-fg);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", sans-serif;
+  animation: input-deck-arrive 220ms var(--deck-ease);
+}
+@keyframes input-deck-arrive {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: none; }
+}
+@media (min-width: 700px) {
+  .input-deck-overlay {
+    left: 50%;
+    right: auto;
+    top: calc(var(--vv-top, 0px) + 8vh);
+    width: min(680px, calc(100vw - 48px));
+    height: min(560px, calc(var(--vv-height, 100dvh) - 16vh));
+    margin-left: calc(min(680px, calc(100vw - 48px)) / -2);
+    padding-top: 0;
+    border: 1px solid var(--deck-surface-line);
+    border-radius: 14px;
+    box-shadow: 0 24px 60px rgba(0, 0, 0, .35);
+    overflow: hidden;
+  }
+}
+.input-deck-overlay-bar {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--deck-surface-line);
+}
+.input-deck-overlay-bar h2 {
+  margin: 0;
+  font-family: inherit;
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.25;
+  letter-spacing: 0;
+  color: inherit;
+}
+.input-deck-overlay-actions { display: flex; gap: 8px; flex: 0 0 auto; }
+.input-deck-overlay-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+}
+.input-deck-button {
+  min-height: 44px;
+  padding: 0 14px;
+  border: 1px solid var(--deck-surface-line);
+  border-radius: 10px;
+  background: transparent;
+  color: var(--deck-fg);
+  font-family: inherit;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+.input-deck-button.is-primary { background: var(--deck-accent); border-color: var(--deck-accent); color: var(--deck-accent-fg); }
+.input-deck-button:focus-visible { outline: 2px solid var(--deck-accent); outline-offset: 2px; }
+.input-deck-help { margin: 0; font-size: 13px; line-height: 1.45; color: var(--deck-muted); }
+.input-deck-field,
+.input-deck-text {
+  flex: 1 1 auto;
+  min-height: 0;
+  box-sizing: border-box;
+  width: 100%;
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--deck-surface-line);
+  border-radius: 10px;
+  background: var(--deck-key-quiet);
+  color: var(--deck-fg);
+  font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  overflow: auto;
+}
+/* 16px keeps iOS from zooming the page when the field takes focus. */
+.input-deck-field { font-size: 16px; line-height: 1.4; resize: none; }
+@media (prefers-color-scheme: light) {
+  .input-deck-overlay:not([data-scheme="dark"]) .input-deck-field,
+  .input-deck-overlay:not([data-scheme="dark"]) .input-deck-text { background: #ffffff; }
+}
+.input-deck-overlay[data-scheme="light"] .input-deck-field,
+.input-deck-overlay[data-scheme="light"] .input-deck-text { background: #ffffff; }
+.input-deck-text {
+  font-size: 12px;
+  line-height: 1.45;
+  white-space: pre;
+  -webkit-user-select: text;
+  user-select: text;
+  -webkit-touch-callout: default;
+  -webkit-overflow-scrolling: touch;
+}
+.input-deck-text:focus-visible,
+.input-deck-field:focus-visible { outline: 2px solid var(--deck-accent); outline-offset: -1px; }
+
+@media (prefers-reduced-motion: reduce) {
+  .input-deck .deck-key,
+  .input-deck .deck-dots i { transition: none; }
+  .input-deck-overlay { animation: none; }
+  .input-deck.is-expanded .deck-tape { scroll-behavior: auto; }
+}

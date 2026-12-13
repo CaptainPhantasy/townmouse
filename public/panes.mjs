@@ -5,6 +5,7 @@ import { chunkInput } from '/input-chunks.mjs';
 import { decodeClipboardText } from '/clipboard-text.mjs';
 import { currentVersion, loadAppVersion } from '/features/app-version.mjs';
 import { createViewedWatch, createPictureLoop } from '/browser-picture.mjs';
+import { createInputDeck, trackViewport, watchPaste, bufferText } from '/input-deck.mjs';
 
 const API_ROOT = '/api/panes';
 const STATE_POLL_MS = 1200;
@@ -66,6 +67,7 @@ const els = {
   closeCancel: byId('close-cancel'),
   closeApprove: byId('close-approve'),
   keybar: byId('pane-keybar'),
+  deck: byId('pane-deck'),
   contextMenu: byId('pane-context-menu'),
   browserContextMenu: byId('browser-context-menu'),
   browserControl: byId('browser-control'),
@@ -602,19 +604,38 @@ function paneTitle(pane, index) {
   return `Terminal ${index + 1}`;
 }
 
-// ─── Terminal key bar ──────────────────────────────────────────────────────
-// Phones have no Esc/Tab/Ctrl/arrow keys. Emit the same xterm sequences as the
-// main terminal directly through the pane input queue, independent of focus.
-
-const PANE_SEQ = {
-  esc: '\x1b', tab: '\t',
-  up: '\x1b[A', down: '\x1b[B', right: '\x1b[C', left: '\x1b[D',
-  home: '\x1b[H', end: '\x1b[F', pgup: '\x1b[5~', pgdn: '\x1b[6~'
-};
-const paneMods = { ctrl: false, alt: false };
+// ─── On-screen keys ────────────────────────────────────────────────────────
+// A terminal pane on a touch screen gets the input deck (input-deck.mjs): the
+// keys a phone keyboard lacks, with Ctrl, Alt and Shift that also apply to
+// what the keyboard types. A browser pane gets a short row of page keys.
 
 function activeTerminalRecord() {
   const record = records.get(effectiveActivePaneId());
+  return record && record.kind === 'terminal' && !record.disposed ? record : null;
+}
+
+// Which pane the on-screen keys act on. It is the one this person is typing
+// into: the pane that has the keyboard. The workspace's active pane is not
+// that. It is shared by every page and device, and an agent may bring one of
+// its own panes forward at any moment, which moves the outline and nothing
+// else: the keyboard stays where it was, and so must the keys, the paste and
+// the copy. With the keyboard in no pane, they stay with the pane this
+// person last chose on this page; only when they have chosen none here do
+// they follow the active pane.
+let paneChosenHere = null;
+
+function paneWithTheKeys() {
+  const focused = document.activeElement;
+  const root = focused && focused !== document.body && typeof focused.closest === 'function' ? focused.closest('.pane') : null;
+  const holding = root ? records.get(root.dataset.paneId) : null;
+  if (holding && !holding.disposed) return holding;
+  const chosen = paneChosenHere ? records.get(paneChosenHere) : null;
+  if (chosen && !chosen.disposed) return chosen;
+  return records.get(effectiveActivePaneId()) || null;
+}
+
+function deckTerminalRecord() {
+  const record = paneWithTheKeys();
   return record && record.kind === 'terminal' && !record.disposed ? record : null;
 }
 
@@ -668,39 +689,51 @@ function closeReaderView() {
   settleKeyboard(document.activeElement, activeTab());
 }
 
-function syncPaneMods() {
-  if (!els.keybar) return;
-  els.keybar.querySelectorAll('.pane-key.toggle[data-mod]').forEach((button) => {
-    const active = Boolean(paneMods[button.dataset.mod]);
-    button.classList.toggle('active', active);
-    button.setAttribute('aria-pressed', active ? 'true' : 'false');
-  });
+// A line that wrapped onto several rows comes back as one line.
+function terminalText(record) {
+  return record && record.term ? bufferText(record.term.buffer.active) : '';
 }
 
-function clearPaneMods() {
-  paneMods.ctrl = false;
-  paneMods.alt = false;
-  syncPaneMods();
-}
-
-function emitPaneSequence(sequence) {
-  const record = activeTerminalRecord();
-  if (!record) return;
-  sendTerminalInput(record, sequence);
-  clearPaneMods();
-  if (record.term) record.term.focus();
-}
-
-function emitPaneLiteral(character) {
-  const record = activeTerminalRecord();
-  if (!record) return;
-  let output = character;
-  if (paneMods.ctrl && output.length === 1) output = String.fromCharCode(output.charCodeAt(0) & 0x1f);
-  if (paneMods.alt && output.length === 1) output = '\x1b' + output;
-  sendTerminalInput(record, output);
-  clearPaneMods();
-  if (record.term) record.term.focus();
-}
+// One deck for the page. It reaches the terminal pane this person is typing
+// into (deckTerminalRecord) through these callbacks, so it does not need
+// rebuilding when that changes.
+const paneDeck = els.deck ? createInputDeck({
+  mount: els.deck,
+  send: (data) => {
+    const record = deckTerminalRecord();
+    if (record) sendTerminalInput(record, data);
+  },
+  focus: () => { deckTerminalRecord()?.term?.focus(); },
+  blur: () => { deckTerminalRecord()?.term?.blur(); },
+  isFocused: () => {
+    const term = deckTerminalRecord()?.term;
+    return Boolean(term && term.textarea && document.activeElement === term.textarea);
+  },
+  // Paste is not instant: the clipboard may ask the person first, and the
+  // paste sheet stays open as long as they like. The pane is chosen when they
+  // ask, and it is theirs to choose: an agent bringing one of its own panes
+  // forward does not change it. If the person has moved to another pane by
+  // the time the text arrives, or the pane is gone, nothing is pasted.
+  pasteTarget: () => { const record = deckTerminalRecord(); return record ? record.id : null; },
+  paste: (text, chosen) => {
+    const record = deckTerminalRecord();
+    if (!record || record.id !== chosen) {
+      showNotice('The pane changed before the paste arrived. Nothing was pasted.', 'error');
+      return false;
+    }
+    if (record.term) record.term.paste(text);
+    else sendTerminalInput(record, text);
+    return true;
+  },
+  getSelection: () => {
+    const term = deckTerminalRecord()?.term;
+    return term && term.hasSelection() ? term.getSelection() : '';
+  },
+  getText: () => terminalText(deckTerminalRecord()),
+  modes: () => ({ applicationCursor: Boolean(deckTerminalRecord()?.term?.modes?.applicationCursorKeysMode) }),
+  notify: (message) => showNotice(message, 'info', 2600),
+  scheme: 'dark' // this page is dark whatever the device is set to
+}) : null;
 
 function makePaneKey(label, options = {}) {
   const button = document.createElement('button');
@@ -708,23 +741,6 @@ function makePaneKey(label, options = {}) {
   button.className = 'pane-key';
   button.textContent = label;
   if (options.title) button.title = options.title;
-  if (options.key) button.dataset.key = options.key;
-  if (options.toggle) {
-    button.classList.add('toggle');
-    button.dataset.mod = options.toggle;
-    button.setAttribute('aria-pressed', 'false');
-    button.addEventListener('click', () => {
-      paneMods[options.toggle] = !paneMods[options.toggle];
-      Object.keys(paneMods).forEach((name) => {
-        if (name !== options.toggle) paneMods[name] = false;
-      });
-      syncPaneMods();
-    });
-  } else if (options.sequence) {
-    button.addEventListener('click', () => emitPaneSequence(options.sequence));
-  } else if (options.literal) {
-    button.addEventListener('click', () => emitPaneLiteral(options.literal));
-  }
   return button;
 }
 
@@ -733,56 +749,44 @@ let keybarKind = '';
 function makeBrowserKey(label, key, title) {
   const button = makePaneKey(label, { title });
   button.addEventListener('click', () => {
-    const record = records.get(effectiveActivePaneId());
+    const record = paneWithTheKeys();
     if (record && record.kind === 'browser') void browserAction(record, 'key', { key });
   });
   return button;
 }
 
-function buildPaneKeybar(kind = 'terminal') {
-  if (!els.keybar || keybarKind === kind) return;
-  keybarKind = kind;
-  const keys = kind === 'browser'
-    ? [
-      makeBrowserKey('ENTER', 'Enter', 'Enter'),
-      makeBrowserKey('TAB', 'Tab', 'Tab'),
-      makeBrowserKey('ESC', 'Escape', 'Escape'),
-      makeBrowserKey('←', 'ArrowLeft', 'Left'),
-      makeBrowserKey('↑', 'ArrowUp', 'Up'),
-      makeBrowserKey('↓', 'ArrowDown', 'Down'),
-      makeBrowserKey('→', 'ArrowRight', 'Right'),
-      makeBrowserKey('⌫', 'Backspace', 'Backspace')
-    ]
-    : [
-      makePaneKey('ESC', { sequence: PANE_SEQ.esc, title: 'Escape' }),
-      makePaneKey('TAB', { sequence: PANE_SEQ.tab, title: 'Tab' }),
-      makePaneKey('CTRL', { toggle: 'ctrl', title: 'Ctrl (sticky)' }),
-      makePaneKey('ALT', { toggle: 'alt', title: 'Alt (sticky)' }),
-      makePaneKey('C', { literal: 'c', key: 'c', title: 'C; with CTRL active sends Ctrl+C' }),
-      makePaneKey('←', { sequence: PANE_SEQ.left, title: 'Left' }),
-      makePaneKey('↑', { sequence: PANE_SEQ.up, title: 'Up' }),
-      makePaneKey('↓', { sequence: PANE_SEQ.down, title: 'Down' }),
-      makePaneKey('→', { sequence: PANE_SEQ.right, title: 'Right' }),
-      makePaneKey('HOME', { sequence: PANE_SEQ.home, title: 'Home' }),
-      makePaneKey('END', { sequence: PANE_SEQ.end, title: 'End' }),
-      makePaneKey('PGUP', { sequence: PANE_SEQ.pgup, title: 'Page Up' }),
-      makePaneKey('PGDN', { sequence: PANE_SEQ.pgdn, title: 'Page Down' })
-    ];
-  els.keybar.replaceChildren(...keys);
+function buildBrowserKeybar() {
+  if (!els.keybar || keybarKind === 'browser') return;
+  keybarKind = 'browser';
+  els.keybar.replaceChildren(
+    makeBrowserKey('ENTER', 'Enter', 'Enter'),
+    makeBrowserKey('TAB', 'Tab', 'Tab'),
+    makeBrowserKey('ESC', 'Escape', 'Escape'),
+    makeBrowserKey('←', 'ArrowLeft', 'Left'),
+    makeBrowserKey('↑', 'ArrowUp', 'Up'),
+    makeBrowserKey('↓', 'ArrowDown', 'Down'),
+    makeBrowserKey('→', 'ArrowRight', 'Right'),
+    makeBrowserKey('⌫', 'Backspace', 'Backspace')
+  );
 }
 
 function updateKeybar() {
-  if (!els.keybar) return;
-  const record = activeTerminalRecord();
+  // The keys shown are for the pane this person is typing into.
+  const record = deckTerminalRecord();
   const active = records.get(effectiveActivePaneId());
-  if (active && active.kind === 'browser') {
-    buildPaneKeybar('browser');
-    els.keybar.hidden = false;
-  } else if (record) {
-    buildPaneKeybar('terminal');
-    els.keybar.hidden = false;
-  } else {
-    els.keybar.hidden = true;
+  const mine = paneWithTheKeys();
+  const browser = Boolean(mine && mine.kind === 'browser');
+  if (els.keybar) {
+    if (browser) buildBrowserKeybar();
+    els.keybar.hidden = !browser;
+  }
+  if (els.deck) {
+    const show = Boolean(record);
+    if (els.deck.hidden !== !show) {
+      els.deck.hidden = !show;
+      // The deck could not measure itself while hidden.
+      if (show) paneDeck?.refresh();
+    }
   }
   if (els.menuReader) els.menuReader.disabled = !active;
   if (els.menuFontUp) els.menuFontUp.disabled = !record;
@@ -1157,12 +1161,15 @@ function overlayOpen() {
     || !els.pageDialog.hidden
     || !els.browserControl.hidden
     || !els.contextMenu.hidden
-    || !els.browserContextMenu.hidden;
+    || !els.browserContextMenu.hidden
+    // The on-screen keys' own sheets: the paste field, the copy view and the
+    // key editor (input-deck.mjs).
+    || Boolean(document.querySelector('.input-deck-overlay'));
 }
 
 // Where the keyboard may stay when the panes are rebuilt.
 function keepsKeyboard(element) {
-  return Boolean(element && element.closest('.pane, dialog, .reader-view, .page-dialog, .context-menu'));
+  return Boolean(element && element.closest('.pane, dialog, .reader-view, .page-dialog, .context-menu, .input-deck-overlay'));
 }
 
 function settleKeyboard(previously, tab) {
@@ -1549,6 +1556,9 @@ function prunePaneMemory() {
 
 async function setActivePane(paneId) {
   if (!paneId || !currentState) return;
+  // Every caller is this person, on this page: a tap, the keyboard moving,
+  // a pane they added. It is the pane the on-screen keys act on from now.
+  paneChosenHere = paneId;
   if (currentState.activePaneId === paneId) { updateActiveClasses(); return; }
   currentState = { ...currentState, activePaneId: paneId };
   updateActiveClasses();
@@ -1740,8 +1750,12 @@ function mountTerminal(record) {
     try { navigator.clipboard?.writeText(term.getSelection()); } catch (_) { /* clipboard denied */ }
     return false;
   });
+  // The browser's own Paste is not typing: the deck leaves it alone. The
+  // listener lives and dies with this terminal's element.
+  watchPaste(term.element);
   term.onData((data) => {
-    if (!record.disposed && data) sendTerminalInput(record, data);
+    // Ctrl, Alt and Shift held on the on-screen keys apply to what is typed.
+    if (!record.disposed && data) sendTerminalInput(record, paneDeck ? paneDeck.transformTyped(data) : data);
   });
   term.onResize(({ cols, rows }) => {
     if (!record.disposed && !record.opensWide) sendTerminalResize(record, cols, rows);
@@ -3115,15 +3129,9 @@ Object.defineProperty(window.__panes, '__debug', {
   enumerable: false
 });
 
-const syncKeyboardInset = () => {
-  const viewport = window.visualViewport;
-  const inset = viewport ? Math.max(0, window.innerHeight - viewport.height - viewport.offsetTop) : 0;
-  document.documentElement.style.setProperty('--keyboard-inset', `${Math.round(inset)}px`);
-  document.body.classList.toggle('keyboard-open', inset > 80);
-};
-window.visualViewport?.addEventListener('resize', syncKeyboardInset);
-window.visualViewport?.addEventListener('scroll', syncKeyboardInset);
-syncKeyboardInset();
+// Where the visible screen is once a keyboard covers part of it: sets
+// --vv-top, --vv-height, --keyboard-inset and body.keyboard-open / typing-mode.
+trackViewport();
 
 let layoutResizeFrame = 0;
 window.addEventListener('resize', () => {
@@ -3175,7 +3183,7 @@ document.addEventListener('beforeinput', (event) => {
   event.preventDefault();
 }, { capture: true });
 
-buildPaneKeybar();
+updateKeybar();
 bindEvents();
 void loadAppVersion().then((version) => { if (version) updateDocumentTitle(activeTab()); });
 void bootstrap();

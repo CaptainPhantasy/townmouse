@@ -2,8 +2,37 @@
 
 All notable changes to Townmouse and the TerminalOne engine it embeds.
 
-Townmouse is version 0.5.0 and is licensed AGPL-3.0-only. The 1.0.x entries below are the engine's inherited release history; the version numbers and dates stay exactly where history put them.
+Townmouse is version 0.6.0 and is licensed AGPL-3.0-only. The 1.0.x entries below are the engine's inherited release history; the version numbers and dates stay exactly where history put them.
 
+
+## [0.6.0] — 2026-12-12
+
+### On-screen keys and a keyboard that no longer covers the terminal
+
+- **The phone keyboard no longer hides the terminal.** The page is pinned to the part of the screen you can see, including when iOS slides it up or down, so the line you are typing on and the keys above the keyboard are always in view. While you type on a short screen, the header, session row, footer and bottom navigation give their room to the terminal; the keyboard key puts the keyboard away and brings them back.
+- **One set of on-screen keys for every touch screen** (`public/input-deck.mjs`), shared by the terminal page and the pane workspace, and decided by the screen rather than the browser's name, so Android tablets and phones get them as well as iPhone and iPad. Row one: Esc, Tab, Ctrl, Alt and the arrows; a phone is ten keys across, a tablet takes as many more as fit.
+- **Ctrl, Alt and Shift are real modifiers.** One tap holds for the next key, two taps lock. They apply to what you type on the keyboard as well as to the on-screen keys, and they combine (Alt+Left, Shift+Tab, Ctrl+Shift+arrow). A key on a hardware keyboard counts as well: Alt then the keyboard's Left is Alt+Left, Shift then its Tab is Shift+Tab, and that key uses the modifier up instead of leaving it for the next letter. The browser's own Paste is never changed by a held modifier, and neither is dictation: when a phrase is sent again as it grows ("cat", then "cats"), the new end of it is part of the phrase, not a key. Before this, Ctrl applied only to the bar's own buttons.
+- **A strip of further keys**, swiped sideways: paste, copy, Home, End, PgUp, PgDn, Ins, Del, twenty Ctrl chords, F1 to F12, and the symbols a phone keyboard buries.
+- **Paste and copy.** Paste reads the clipboard, with a text field as the fallback when the browser will not hand it over. Copy takes the selection, or opens the terminal's text full screen for the device's own selection handles, with Copy all.
+- **Keys of your own.** Add a label and what it sends (`^C`, `\n`, `\e`, `\t`, `\xNN`, or plain text); they lead the strip.
+- **With the keyboard away**, a row of Enter, Space, Backspace, y, n and q answers prompts and drives full-screen programs without raising the keyboard.
+- A tap on an on-screen key never takes the keyboard away from the terminal.
+- **Paste goes to the terminal you were typing in when you asked, or nowhere.** The clipboard can take a moment to answer, and the paste sheet stays open as long as you like. If an agent shows one of its own shells in that time, nothing is pasted and the page says so. What was on your clipboard is never typed into a shell you did not choose.
+- **In the pane workspace the on-screen keys, Paste and Copy act on the pane that has your keyboard.** They used to follow the workspace's active pane, which an agent may move to one of its own panes at any moment; that moves the outline, and no longer moves your keys or your paste. With the keyboard away they stay with the pane you last chose on that device.
+- **The Paste in the Tools drawer is a real paste.** It goes through the same path as the on-screen Paste: held modifiers do not change it, it is wrapped as a paste when the shell asks for that, and it is bound to the terminal you were looking at. Text a tool sends for you (a snippet, a line from the history) is never changed by a held modifier either.
+- **A long line is copied whole.** The copy view and Copy all used to break a wrapped line at every row; an address or a command now comes back as the one line it was.
+- **A swipe that starts on Backspace or an arrow is not a press.** Those keys acted the moment a finger landed, so the swipe up that opens the command history also deleted a character or moved the cursor. They now act when the finger lifts where it landed, or after it has rested there (0.18 s) to start repeating.
+- In a narrow desktop window, the pane workspace leaves the keyboard with the keys' own sheets (the key editor, the paste field) when a pane is added or removed elsewhere.
+
+### Removed
+
+- **The seven-second chrome collapse on phones.** A terminal that changes size on a timer redraws the program running in it and moves text out from under a finger. Nothing rearranges itself on a timer now.
+- The key-bar settings panel (`keybar-config`) and the two separate iPhone and iPad key bars; the shared keys replace them. The originals are kept in the project's dated quarantine folder, not deleted.
+
+### Known limits
+
+- Ten keys across a phone are 33px wide (31px on a 375px phone), the width of the system keyboard's own keys, and 44px tall.
+- Proven in headless Chrome with a simulated keyboard; not yet proven on a physical iPhone, iPad or Android device.
 
 ## [0.5.0] — 2026-12-12
 

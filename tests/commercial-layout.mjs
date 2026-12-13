@@ -36,7 +36,7 @@ export function measureLayout() {
  };
  const intersection=(a,b)=>Math.max(0,Math.min(a.right,b.right)-Math.max(a.left,b.left))*Math.max(0,Math.min(a.bottom,b.bottom)-Math.max(a.top,b.top));
  const scope=document.querySelector('#settingsModal.open,.t1palette.open,.t1-tablet-sheet.open,.t1-swipe-history-tray.open') || (document.body.classList.contains('t1-tools-open') ? document.querySelector('#t1toolbar') : document);
- const controls=[...scope.querySelectorAll('button,select,.t1session-tab,.t1keybar-cfg label')].filter(visible);
+ const controls=[...scope.querySelectorAll('button,select,.t1session-tab')].filter(visible);
  const readable=[...new Set([...controls,...scope.querySelectorAll('.terminal-title,.terminal-status,.terminal-footer span,.t1-smart-suggest .label')])].filter(visible);
  const regions=[...scope.querySelectorAll('.terminal-header,.t1toolbar,.terminal-container,.keybar,.terminal-footer,.t1-chrome-fab,.t1-fab,.t1-smart-suggest,.t1toast')].filter(visible);
  const overlaps=[];let pairs=0;

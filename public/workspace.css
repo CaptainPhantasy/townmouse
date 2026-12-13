@@ -399,7 +399,6 @@ body.workspace {
   min-width: 0;
 }
 .workspace :focus-visible { outline: 2px solid var(--ws-blue); outline-offset: 3px; }
-.workspace .keybar .kb-key:active, .workspace .keybar .kb-key.toggle.active { color: #fff; }
 .workspace .t1button.active { color: #fff; }
 .workspace input, .workspace select, .workspace textarea { color-scheme: light; accent-color: var(--ws-blue); }
 
@@ -817,25 +816,6 @@ body.workspace:has(#settingsModal.open) { padding-right: calc(16px + var(--ws-do
 .workspace.browser-open .split-handle:focus-visible { outline: 2px solid var(--ws-blue); outline-offset: 2px; }
 body.split-dragging { user-select: none; }
 
-/* Tablet key grid — only on the tablet device, never an empty strip on desktop. */
-.workspace[data-device="ipad"] .keybar.ipad {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  padding: 8px;
-  align-items: stretch;
-}
-.workspace .keybar.ipad .kb-grid-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; width: 100%; }
-.workspace .keybar.ipad .kb-group { display: flex; gap: 4px; border: 0; padding: 0; }
-.workspace .keybar.ipad .kb-arrow-cluster {
-  display: grid;
-  grid-template-columns: repeat(3, 44px);
-  grid-auto-rows: 44px;
-  gap: 4px;
-}
-.workspace .keybar.ipad .kb-arrow-cluster .kb-key { width: 44px; min-width: 44px; }
-.workspace .keybar.ipad .kb-arrow-empty { visibility: hidden; pointer-events: none; }
-
 @keyframes drawer-in { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
 @keyframes dock-in { from { opacity: 0; transform: translateX(14px); } to { opacity: 1; transform: none; } }
 @keyframes surface-in { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
@@ -996,12 +976,6 @@ body.split-dragging { user-select: none; }
   .workspace .terminal-container { padding: 8px; }
   .workspace .terminal-footer { display: none; }
   .workspace .t1-smart-suggest { display: none !important; }
-  .workspace .keybar { padding: 2px 4px; gap: 3px; }
-  .workspace .keybar.ipad { display: none !important; }
-  .workspace .keybar .kb-key { min-height: 44px; }
-  .workspace .keybar .kb-keys-toggle svg { width: 18px; height: 18px; }
-  .workspace[data-device="iphone"] .keybar .kb-group:nth-child(n+2) { display: none; }
-  .workspace[data-device="iphone"] .keybar.keys-expanded .kb-group { display: flex; }
 
   .workspace.browser-open .terminal-container,
   .workspace.browser-open .terminal-header,
@@ -1047,22 +1021,6 @@ body.split-dragging { user-select: none; }
   .drawer-groups { max-height: none; }
   .drawer-row { min-height: 48px; }
 
-  /* After 7s without a touch, the content takes the screen; the bottom nav stays. */
-  body.chrome-idle .terminal-header,
-  body.chrome-idle .keybar,
-  body.chrome-idle .t1session-tabs,
-  body.chrome-idle .t1-smart-suggest,
-  /* The browser state row survives the collapse: it is the only answer to
-     what the agent can see and control. */
-  body.chrome-idle .browser-tabstrip,
-  body.chrome-idle #browser-permissions,
-  body.chrome-idle #browser-address,
-  body.chrome-idle #browser-type { display: none !important; }
-  /* No overlay: the wake tap must land on the terminal/browser itself. */
-  body.chrome-idle .app-shell { position: relative; }
-  body.chrome-idle .terminal-container { flex: 1 1 auto; }
-  body.chrome-idle .browser-canvas { flex: 1 1 auto; }
-  body.chrome-idle .browser-surface { height: 100%; }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -1497,16 +1455,55 @@ body.split-dragging { user-select: none; }
   tab-size: 4;
 }
 
-/* Software keyboard: lift the fixed navigation and reserve its height so the
-   focused field and terminal stay above the keyboard. */
-@media (max-width: 699px) {
-  body.workspace.keyboard-open {
-    padding-bottom: calc(84px + var(--keyboard-inset, 0px) + env(safe-area-inset-bottom));
-  }
+/* ── Software keyboard ──────────────────────────────────────────────────────
+   A phone leaves the page its full height under the keyboard and shows only
+   part of it, and iOS may also slide that part down the page. input-deck.mjs
+   measures the part that can be seen (--vv-top, --vv-height) and how much of
+   the bottom is covered (--keyboard-inset). The page is pinned to what can be
+   seen, so nothing a person is using is ever under the keyboard or above the
+   top of the screen. */
+body.workspace.keyboard-open {
+  position: fixed;
+  top: var(--vv-top, 0px);
+  left: 0;
+  right: 0;
+  height: var(--vv-height, 100%);
+}
+@media (min-width: 700px) {
   body.workspace.keyboard-open .workspace-nav {
-    bottom: calc(env(safe-area-inset-bottom) + var(--keyboard-inset, 0px));
+    top: calc(var(--vv-top, 0px) + 16px);
+    bottom: calc(var(--keyboard-inset, 0px) + 16px);
   }
 }
+@media (max-width: 699px) {
+  body.workspace.keyboard-open { padding-bottom: 76px; }
+  body.workspace.keyboard-open .workspace-nav { bottom: var(--keyboard-inset, 0px); }
+  body.workspace.keyboard-open .workspace-drawer,
+  body.workspace.keyboard-open #settingsModal { bottom: calc(76px + var(--keyboard-inset, 0px)); }
+}
+
+/* Typing mode: the keyboard is up, the screen left over is short, and the
+   terminal has the keyboard. Everything that is not the terminal or its keys
+   gives up its room. The keyboard key at the end of the first row of keys
+   puts the keyboard away, and the rest of the page comes back with it. */
+body.workspace.typing-mode:has(.terminal-container :focus) {
+  padding: env(safe-area-inset-top) env(safe-area-inset-right) 0 env(safe-area-inset-left);
+}
+body.workspace.typing-mode:has(.terminal-container :focus) .workspace-nav,
+body.workspace.typing-mode:has(.terminal-container :focus) .terminal-header,
+body.workspace.typing-mode:has(.terminal-container :focus) .t1toolbar,
+body.workspace.typing-mode:has(.terminal-container :focus) .t1session-tabs,
+body.workspace.typing-mode:has(.terminal-container :focus) .t1-smart-suggest,
+body.workspace.typing-mode:has(.terminal-container :focus) .terminal-footer { display: none !important; }
+body.workspace.typing-mode:has(.terminal-container :focus) .app-shell {
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+  /* Rows of text rarely divide the height exactly; the remainder is the
+     terminal's colour, not a white band above the keys. */
+  background: var(--term-bg, #14171b);
+}
+body.workspace.typing-mode:has(.terminal-container :focus) .terminal-container { padding: 4px 4px 0; }
 
 /* iOS zooms the whole layout when a focused field is under 16px. */
 @media (pointer: coarse) {
@@ -1614,8 +1611,4 @@ body.split-dragging { user-select: none; }
     width: 340px;
     height: auto;
   }
-  /* The narrower live column would wrap the key bar into two rows. While a
-     panel is open, give the rows back to the terminal. */
-  body.workspace:has(.workspace-drawer[open]) .keybar,
-  body.workspace:has(#settingsModal.open) .keybar { display: none !important; }
 }

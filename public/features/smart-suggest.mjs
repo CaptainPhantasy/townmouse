@@ -50,7 +50,7 @@ export function init(T1) {
   bar.className = 't1-smart-suggest';
   bar.setAttribute('role', 'toolbar');
   bar.setAttribute('aria-label', 'Smart suggestions');
-  const keybar = document.getElementById('keybarIphone');
+  const keybar = document.getElementById('inputDeck');
   if (keybar) keybar.parentNode.insertBefore(bar, keybar);
 
   function readHistory() {

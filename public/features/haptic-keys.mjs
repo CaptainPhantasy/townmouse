@@ -27,16 +27,18 @@ export function init(T1) {
   }
 
   function scan() {
-    document.querySelectorAll('#keybarIphone .kb-key, #keybarIpad .kb-key').forEach(wire);
+    document.querySelectorAll('#inputDeck .deck-key').forEach((key) => {
+      if (key.dataset.haptic) return;
+      key.dataset.haptic = '1';
+      wire(key);
+    });
   }
 
   // Initial scan plus observer for dynamic rebuilds.
   scan();
   const mo = new MutationObserver(scan);
-  for (const id of ['keybarIphone', 'keybarIpad']) {
-    const el = document.getElementById(id);
-    if (el) mo.observe(el, { childList: true, subtree: true });
-  }
+  const deck = document.getElementById('inputDeck');
+  if (deck) mo.observe(deck, { childList: true, subtree: true });
 
   window.__terminalOneHaptic = { fire, wired: scan };
 }

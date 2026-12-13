@@ -53,11 +53,28 @@ The layouts share a navigation model, not a pixel grid. Each device gets the str
 
 **Desktop (1440×900 and wider).** A 208px sidebar holds the brand, Terminal, Browser, the tab list, New tab, Agent, Tools, and the real local server address. The terminal fills the main frame. Opening a browser splits the frame horizontally with a 60px header and a 30px footer. The 12px separator between terminal and browser is draggable left and right; the terminal keeps at least 320px and the browser at least 420px. Browser tabs live in the sidebar; sharing controls are always visible in the browser surface.
 
-**Tablet (820×1180).** A 72px labeled rail holds the mark, Terminal, Browser, Agent, and Tools. The terminal fills the frame. Opening a browser stacks the terminal above the browser with a draggable separator; the key bar and footer leave the split so the browser gets the space. The separator can be dragged up and down between a 25% and 75% browser share. Browser tabs, Share, Expand, and Hide live in the browser tab strip. Share reveals the permissions row. Expand gives the browser the whole frame.
+**Tablet (820×1180).** A 72px labeled rail holds the mark, Terminal, Browser, Agent, and Tools. The terminal fills the frame. Opening a browser stacks the terminal above the browser with a draggable separator; the on-screen keys and footer leave the split so the browser gets the space. The separator can be dragged up and down between a 25% and 75% browser share. Browser tabs, Share, Expand, and Hide live in the browser tab strip. Share reveals the permissions row. Expand gives the browser the whole frame.
 
-**Phone (393×852).** A bottom navigation holds Terminal, Browser, Agent, and Tools. One task surface is visible at a time. The terminal key bar collapses to one row of essentials plus a chevron that reveals the rest. In the browser, the state row sits at the top. The tab strip, address bar, and Share sit at the bottom above the remote keyboard, within thumb reach. The address bar carries back, forward, reload, the URL, and Go; Share opens the permissions row above the address bar. The tab itself carries Close. The control rows keep their 44pt targets but carry almost no outer padding. After seven seconds without a touch, every chrome row except the bottom navigation collapses, and the terminal or browser fills the frame. The first touch wakes the chrome; the bottom navigation stays awake and operable throughout.
+**Phone (393×852).** A bottom navigation holds Terminal, Browser, Agent, and Tools. One task surface is visible at a time. The terminal's on-screen keys sit above the navigation (see On-screen keys below). In the browser, the state row sits at the top. The tab strip, address bar, and Share sit at the bottom above the remote keyboard, within thumb reach. The address bar carries back, forward, reload, the URL, and Go; Share opens the permissions row above the address bar. The tab itself carries Close. The control rows keep their 44pt targets but carry almost no outer padding. Nothing collapses on a timer: a terminal that changes size on its own redraws whatever is running in it and moves text out from under a finger. The room goes to the terminal when a person starts typing, and comes back when they put the keyboard away.
 
-Content first is the phone's whole personality. The navigation never leaves.
+Content first is the phone's whole personality.
+
+## On-screen keys (Or: The Keys a Phone Keyboard Forgot)
+
+Recorded 2026-12-12, after the owner reported that the phone keyboard covered the terminal and that there was no way to send Ctrl chords, function keys, copy or paste. Both reports were true: the layout subtracted the keyboard's height but did not follow the screen when iOS slid it, and Ctrl and Alt applied only to the key bar's own buttons, never to a typed letter.
+
+One module, `public/input-deck.mjs`, serves the terminal page and the pane workspace. It knows nothing about either page: a page hands it a place to draw and a way to send bytes.
+
+- **It shows on screens you touch** (a coarse pointer, or a width under 700px), decided by the screen and not by the browser's name, so an Android tablet gets the same keys as an iPad. A desktop with a mouse gets none.
+- **Row one** is Esc, Tab, Ctrl, Alt and the four arrows, then two controls: more keys, and the keyboard. A phone is ten keys across, the same count and width as the phone keyboard's own top row, and 44px tall. A wider screen takes as many more as fit (Shift, Home, End, PgUp, PgDn, Del, Paste, Copy) and never repeats a key in row two.
+- **Row two** is one strip, swiped sideways, in sets of ten: editing (Paste, Copy, Shift, Shift+Tab, Home, End, PgUp, PgDn, Ins, Del), twenty Ctrl chords, F1 to F12, and the symbols a phone keyboard buries two taps deep. Keys a person makes for themselves lead the strip.
+- **Ctrl, Alt and Shift are real modifiers.** One tap holds for the next key, a second tap locks, a third lets go. They apply to a key on the deck and to a letter typed on the keyboard alike, and they combine. A paste or a dictated phrase is never altered.
+- **With the keyboard away**, a third row offers Enter, Space, Backspace, y, n and q, which is what a prompt or a full-screen program asks for. The strip starts closed here so reading gets the room; more-keys opens it, and that choice is remembered apart from the typing one.
+- **A tap on a key never takes the keyboard from the terminal.**
+- **Paste** reads the clipboard and falls back to a field for browsers that will not hand it over. **Copy** copies the selection, or opens the terminal's text full screen for the device's own selection handles, with Copy all.
+- **Keyboard up.** The page is pinned to the part of the screen that can be seen (`--vv-top`, `--vv-height`), so nothing in use is under the keyboard or above the top edge. On a short screen with the terminal focused (typing mode), the header, session row, footer and navigation give their room to the terminal; the keyboard key brings them back.
+
+Key width is the one place this goes under 44pt: ten across a 393px phone is 33px a key (31px at 375px), matching the system keyboard directly beneath it. Height stays 44px.
 
 ## Pane workspace (Or: Four Live Things in a 2x2 Box)
 
@@ -109,7 +126,7 @@ Recorded 2026-11-29. The row is the server's list and nothing else: the page kee
 
 ## Motions (Or: Six Motions, Then We Stop)
 
-Six motions, all with a job. The house style is arrive, do not perform.
+Six motions in the workspace, all with a job, and four small ones in the on-screen keys (listed in the header of `public/input-deck.css`: key release 180ms, modifier state 180ms, set indicator 200ms, sheet arrival 220ms; a key press itself is immediate). The house style is arrive, do not perform.
 
 1. **Drawer reveal** — Tools opens and closes; 260ms; `cubic-bezier(.2,.8,.2,1)`; reduced-motion: immediate, no transform.
 2. **Surface switch** — terminal or browser surface enters; 220ms; `cubic-bezier(.2,.8,.2,1)`; reduced-motion: immediate.
@@ -125,8 +142,8 @@ Reduced motion also disables the xterm cursor blink and the two-finger inertia s
 - Native buttons, inputs, selects, and modal dialogs; visible 2px focus ring.
 - Browser tabs use `role="tab"` with `aria-selected`; the tab lists use `role="tablist"`. Workspace navigation uses `aria-current="page"`.
 - The phone permission select keeps an accessible name; the visual label is present when Share is open.
-- Primary controls and tab close are at least 44pt. The split separator is a visible line with a grip, pointer and touch drag, and keyboard support: Left and Right arrows on the desktop vertical separator, Up and Down on the tablet horizontal separator, with Home and End jumping to the bounds. Safe-area insets are respected at the top, bottom, and around the phone sheet.
-- The phone's collapsed state is not a trap: keydown wakes the chrome, the bottom navigation remains reachable, and the first touch on the content only restores the chrome instead of activating the page or terminal underneath.
+- Primary controls and tab close are at least 44pt; the on-screen keys are 44px tall and as wide as the phone keyboard's own keys. The split separator is a visible line with a grip, pointer and touch drag, and keyboard support: Left and Right arrows on the desktop vertical separator, Up and Down on the tablet horizontal separator, with Home and End jumping to the bounds. Safe-area insets are respected at the top, bottom, and around the phone sheet.
+- Typing mode is not a trap: the keyboard key at the end of the first row of on-screen keys puts the keyboard away, and the header and navigation return with it.
 - Closing a shell is destructive, from a chip, from the Sessions sheet or from Tools, and always uses the same in-design confirmation with Cancel and Close terminal. It names the shell and says what the window will show next. The settings dialog uses the workspace type system and 44px fields.
 - Text and controls meet contrast on the porcelain chrome; the terminal keeps its own theme.
 

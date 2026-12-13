@@ -53,6 +53,8 @@ export function init(T1) {
       button.textContent = state === 'recording' ? 'Stop' : state === 'transcribing' ? 'Wait' : 'Voice';
       button.title = supported() ? 'Voice input' : 'Voice input needs a secure connection and a supported browser';
     }
+    // The key among the on-screen keys shows the same state.
+    T1.deck?.syncExtraKeys();
   }
 
   function pickMimeType() {
@@ -197,26 +199,16 @@ export function init(T1) {
     toolbar.appendChild(registerButton(button));
   }
 
-  function ensureKeybarButtons() {
-    for (const button of Array.from(buttons)) {
-      if (!button.isConnected) buttons.delete(button);
-    }
-    const device = T1.device;
-    const ids = device === 'iphone' ? ['keybarIphone'] : device === 'ipad' ? ['keybarIpad'] : [];
-    for (const id of ids) {
-      const bar = document.getElementById(id);
-      if (!bar || bar.querySelector('.t1voice-key')) continue;
-      const group = document.createElement('div');
-      group.className = 'kb-group t1voice-group';
-      const button = document.createElement('button');
-      button.type = 'button';
-      button.className = 'kb-key t1voice-key';
-      group.appendChild(registerButton(button));
-      bar.appendChild(group);
-    }
-  }
-  ensureKeybarButtons();
-  window.addEventListener('orientationchange', () => setTimeout(ensureKeybarButtons, 250));
+  // On a touch screen the voice key sits with the on-screen keys, in the row
+  // shown while the keyboard is away.
+  T1.addDeckKey?.({
+    id: 'voice',
+    label: () => (state === 'recording' ? 'stop' : state === 'transcribing' ? 'wait' : 'voice'),
+    title: 'Voice input',
+    onPress: toggle,
+    pressed: () => state === 'recording',
+    disabled: () => state === 'transcribing' || !supported()
+  });
 
   window.addEventListener('t1:voice-transcript', (event) => {
     const text = normalizeTranscript(event.detail?.text);

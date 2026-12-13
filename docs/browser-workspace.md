@@ -56,11 +56,11 @@ only or Allow control; see "Whose pane is whose" in [panes.md](panes.md). The pa
   terminal and browser stacked vertically when a browser is open. The separator
   is draggable up and down between a 25% and 75% browser share.
 - **Phone:** bottom navigation with Terminal, Browser, Agent, and Tools. One task
-  surface is visible at a time. The key bar collapses to one row; the chevron
-  reveals the remaining keys. Browser tabs and sharing controls live in the
-  browser surface. The browser and terminal chrome is tightly padded, and after
-  seven seconds without a touch it collapses to the content; the bottom
-  navigation stays and the next touch wakes the chrome.
+  surface is visible at a time. The terminal's on-screen keys are ten across,
+  with a strip of further keys that opens on demand. Browser tabs and sharing controls live in the
+  browser surface. The browser and terminal chrome is tightly padded. Nothing
+  collapses on a timer; while typing in the terminal with the keyboard up, the
+  terminal and its keys take the whole visible screen.
 
 Three layouts, not one layout stretched until it apologizes.
 
